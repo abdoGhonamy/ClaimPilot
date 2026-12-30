@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Security.Claims;
 
 using ClaimPilot.API.Auth;
+using ClaimPilot.Application.Services;
 using ClaimPilot.API.Dtos;
 using ClaimPilot.Application.Interfaces.Review;
 using ClaimPilot.Application.Interfaces.Trace;
@@ -68,6 +69,9 @@ public sealed class ReviewController : ControllerBase
             .Select(ParseAnomaly).Where(row => row is not null).Cast<ReviewAnomalyDto>().ToList();
         var computation = trace.LastOrDefault(row => row.EntityType == "Computation" && row.Action == "completed");
         var (steps, reason) = ParseComputation(computation?.After);
+        if (steps.Any(s => s.Step == "missing_structured_coverage"))
+            anomalies.Add(new ReviewAnomalyDto("missing_structured_coverage", "Warning",
+                reason ?? "Manual review is required.", null));
 
         return Ok(new ReviewExplanationDto(runId, exclusions, anomalies, steps, reason));
     }
@@ -86,10 +90,17 @@ public sealed class ReviewController : ControllerBase
     [HttpPost("{approvalItemId:guid}/edit")]
     [RequireApprovalAuthority(Auth.ApprovalAction.Edit)]
     public async Task<ActionResult<ReviewActionResult>> Edit(Guid approvalItemId, [FromBody] ReviewEditBody request, CancellationToken ct)
-        => Ok(await _service.EditAsync(approvalItemId,
-            new EditRequest(ReviewerId(), request.Comment, request.EditedDecisionJson, request.EditedAmount), ct));
+    {
+        // The authorization filter runs before model binding and checks the existing exposure.
+        var draft = ReviewDraft.Parse(request.EditedDecisionJson, request.EditedAmount);
+        var authority = HttpContext.RequestServices.GetRequiredService<IAuthorityService>();
+        if (!await authority.CanApproveAsync(User, draft.Amount!.Value, "Edit", ct)) return Forbid();
+        return Ok(await _service.EditAsync(approvalItemId,
+            new EditRequest(ReviewerId(), request.Comment, request.EditedDecisionJson, draft.Amount), ct));
+    }
 
     [HttpPost("{approvalItemId:guid}/re-review")]
+    [RequireApprovalAuthority(Auth.ApprovalAction.Edit)]
     [Authorize(Roles = "Adjuster,Supervisor,Director")]
     public async Task<ActionResult<ReviewActionResult>> ReReview(Guid approvalItemId, [FromBody] ReviewReReviewBody request, CancellationToken ct)
         => Ok(await _service.ReReviewAsync(approvalItemId, new ReReviewRequest(ReviewerId(), request.Comment), ct));
@@ -163,7 +174,7 @@ public sealed class ReviewController : ControllerBase
                 ? source.EnumerateArray().Select(step => new ReviewComputationStepDto(
                     step.TryGetProperty("Step", out var name) ? name.GetString() ?? "Step" : "Step",
                     step.TryGetProperty("Description", out var description) ? description.GetString() ?? "" : "",
-                    step.TryGetProperty("Amount", out var amount) && amount.TryGetDecimal(out var number) ? number : null,
+                    step.TryGetProperty("Amount", out var amount) && amount.ValueKind == JsonValueKind.Number && amount.TryGetDecimal(out var number) ? number : null,
                     step.TryGetProperty("Detail", out var detail) ? detail.GetString() : null)).ToList()
                 : new List<ReviewComputationStepDto>();
             return (steps, value.RootElement.TryGetProperty("InsufficiencyReason", out var reason) ? reason.GetString() : null);

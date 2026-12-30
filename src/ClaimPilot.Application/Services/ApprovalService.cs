@@ -44,13 +44,15 @@ public sealed class ApprovalService : IApprovalService
         var item = await GetOrThrowAsync(id, ct);
         RequireState(item, ApprovalStatus.Pending);
 
+        var decision = await RequireDraftAsync(item, ct);
+        EnsureConsistent(item, decision);
         var before = State(item);
         item.Status = ApprovalStatus.Approved;
         item.ReviewedAt = DateTime.UtcNow;
         await AppendHistoryAsync(item, ApprovalAction.Approved, req.ReviewerId, req.Comment,
             before, State(item), ct);
 
-        await FinalizeDecisionAsync(item, req.ReviewerId, req.Comment, ct);
+        await FinalizeDecisionAsync(item, decision, req.ReviewerId, req.Comment, ct);
 
         return new ReviewActionResult(item.Id, item.Status, item.RunId);
     }
@@ -82,8 +84,13 @@ public sealed class ApprovalService : IApprovalService
         var item = await GetOrThrowAsync(id, ct);
         RequireState(item, ApprovalStatus.Pending);
 
+        var edited = ReviewDraft.Parse(req.EditedDecisionJson, req.EditedAmount);
+        var decision = await RequireDraftAsync(item, ct);
         var before = State(item);
         var original = item.Summary;
+        decision.DecisionType = edited.Type;
+        decision.ApprovedAmount = edited.Amount;
+        decision.Rationale = req.EditedDecisionJson;
         item.Status = ApprovalStatus.Edited;
         item.ReviewedAt = DateTime.UtcNow;
         item.Summary = req.EditedDecisionJson;
@@ -92,18 +99,30 @@ public sealed class ApprovalService : IApprovalService
         await AppendHistoryAsync(item, ApprovalAction.Edited, req.ReviewerId, req.Comment,
             before, State(item), ct, editDiff: diff);
 
-        return new ReviewActionResult(item.Id, ApprovalStatus.Pending, item.RunId);
+        return new ReviewActionResult(item.Id, item.Status, item.RunId);
     }
 
-    private async Task FinalizeDecisionAsync(ApprovalItem item, string reviewerId, string? comment, CancellationToken ct)
+    private async Task<Decision> RequireDraftAsync(ApprovalItem item, CancellationToken ct)
     {
-        var decision = await _claims.GetDecisionForRunAsync(item.RunId ?? Guid.Empty, ct);
-        if (decision is null)
-        {
-            _logger.LogWarning("Approval {ApprovalId} approved but no draft decision found for run {RunId}", item.Id, item.RunId);
-            return;
-        }
+        if (item.RunId is not { } runId ||
+            await _claims.GetDecisionForRunAsync(runId, ct) is not { IsFinal: false } decision ||
+            decision.AdjudicationRun.ClaimId != item.ClaimId || decision.AdjudicationRun.FinalDecisionId != null)
+            throw new InvalidStateTransitionException("A non-final draft for this claim is required.");
+        return decision;
+    }
 
+    private static void EnsureConsistent(ApprovalItem item, Decision decision)
+    {
+        if (decision.DecisionType == DecisionType.InsufficientInformation || decision.ApprovedAmount is null)
+            throw new InvalidStateTransitionException("Edit the incomplete draft and re-review it before approval.");
+        var draft = ReviewDraft.Parse(item.Summary);
+        if (decision.DecisionType != draft.Type || decision.ApprovedAmount != draft.Amount)
+            throw new InvalidStateTransitionException("The stored decision and review summary disagree.");
+    }
+
+    private async Task FinalizeDecisionAsync(ApprovalItem item, Decision decision, string reviewerId,
+        string? comment, CancellationToken ct)
+    {
         decision.IsFinal = true;
         decision.ApprovalItemId = item.Id;
         var run = decision.AdjudicationRun;
@@ -146,6 +165,9 @@ public sealed class ApprovalService : IApprovalService
     {
         var item = await GetOrThrowAsync(id, ct);
 
+        if (item.Status is not (ApprovalStatus.Pending or ApprovalStatus.Edited or ApprovalStatus.Escalated))
+            throw new InvalidStateTransitionException("A closed decision cannot return to review.");
+        EnsureConsistent(item, await RequireDraftAsync(item, ct));
         var before = State(item);
         item.Status = ApprovalStatus.Pending;
         await AppendHistoryAsync(item, ApprovalAction.ReReview, req.ReviewerId, req.Comment,

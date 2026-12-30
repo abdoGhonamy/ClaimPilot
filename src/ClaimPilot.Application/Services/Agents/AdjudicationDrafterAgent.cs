@@ -36,15 +36,14 @@ public sealed class AdjudicationDrafterAgent : IAgent
         await _events.Emit(ctx.RunId, ctx.CorrelationId, "agent_started", DisplayName, null, null, ct);
 
         var computation = ComputeSnapshot(ctx);
+        var manual = computation.insufficient && !computation.excluded;
         var draft = new
         {
-            decision = computation.payable > 0
-                ? DecisionType.Approve.ToString()
-                : (computation.excluded || computation.insufficient
-                    ? DecisionType.Reject.ToString()
-                    : DecisionType.Approve.ToString()),
-            proposed_amount = computation.payable,
-            rationale = await DraftRationaleAsync(ctx, computation, ct),
+            decision = (manual ? DecisionType.InsufficientInformation :
+                computation.excluded ? DecisionType.Reject : DecisionType.Approve).ToString(),
+            proposed_amount = manual ? (decimal?)null : computation.payable,
+            rationale = manual ? ctx.State.GetValueOrDefault("computation_reason", "Manual review is required.")
+                : await DraftRationaleAsync(ctx, computation, ct),
             citations = computation.citations,
             edits_open = Array.Empty<object>()
         };
@@ -112,7 +111,8 @@ public sealed class AdjudicationDrafterAgent : IAgent
         ctx.State.TryGetValue("computation_insufficient", out var insufficientText);
         ctx.State.TryGetValue("computation_citations", out var citationsText);
 
-        var payable = decimal.TryParse(payableText, out var p) ? p : 0;
+        var payable = decimal.TryParse(payableText, System.Globalization.CultureInfo.InvariantCulture, out var p)
+            ? p : throw new DomainException("Missing deterministic computation.");
         var excluded = excludedText == "true";
         var insufficient = insufficientText == "true";
 

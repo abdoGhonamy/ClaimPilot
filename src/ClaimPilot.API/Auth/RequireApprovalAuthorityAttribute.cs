@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using ClaimPilot.Application.Interfaces.Review;
+using ClaimPilot.Application.Interfaces.Repositories;
 using ClaimPilot.Domain.Enums;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
@@ -117,7 +118,17 @@ public sealed class RequireApprovalAuthorityAttribute : Attribute, IAsyncAuthori
 
         // 7. Amount authority check (for Approve/Edit)
         var authority = http.RequestServices.GetRequiredService<IAuthorityService>();
-        var amount = item.ProposedAmount ?? 0m;
+        var exposure = item.ProposedAmount;
+        if (exposure is null)
+        {
+            var claims = http.RequestServices.GetRequiredService<IClaimRepository>();
+            exposure = (await claims.GetByIdAsync(item.ClaimId, http.RequestAborted))?.ClaimAmount;
+        }
+        if (exposure is not { } amount || amount < 0)
+        {
+            context.Result = new ForbidResult();
+            return;
+        }
         var allowed = await authority.CanApproveAsync(
             http.User, amount, For.ToString(), http.RequestAborted);
 
