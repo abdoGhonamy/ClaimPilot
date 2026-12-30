@@ -69,12 +69,26 @@ public sealed class PolicyRepository : IPolicyRepository
 
     public Task AddAsync(Policy policy, CancellationToken ct)
     {
+        if (policy.Id == Guid.Empty)
+            policy.Id = Guid.NewGuid();
+
         _db.Policies.Add(policy);
         return _db.SaveChangesAsync(ct);
     }
 
     public Task AddVersionAsync(PolicyVersion version, CancellationToken ct)
     {
+        if (version.Id == Guid.Empty)
+            version.Id = Guid.NewGuid();
+
+        if (version.PolicyId == Guid.Empty && version.Policy is not null)
+            version.PolicyId = version.Policy.Id;
+
+        if (version.Policy is not null && _db.Entry(version.Policy).State == EntityState.Detached)
+            version.Policy = null!;
+
+        version.EffectiveDate = NormalizeUtc(version.EffectiveDate);
+
         _db.PolicyVersions.Add(version);
         return _db.SaveChangesAsync(ct);
     }
@@ -98,11 +112,46 @@ public sealed class PolicyRepository : IPolicyRepository
             .Select(e => e.Code)
             .ToListAsync(ct);
 
-        var coverageSet = existingCoverageCodes.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var exclusionSet = existingExclusionCodes.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var coverageSet = existingCoverageCodes
+            .Select(c => c.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var exclusionSet = existingExclusionCodes
+            .Select(e => e.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        var addedCoverage = coverageList.Where(c => !coverageSet.Contains(c.Code)).ToList();
-        var addedExclusions = exclusionList.Where(e => !exclusionSet.Contains(e.Code)).ToList();
+        var addedCoverage = new List<CoverageItem>();
+        foreach (var item in coverageList)
+        {
+            var normalizedCode = item.Code.Trim();
+            if (!coverageSet.Add(normalizedCode))
+                continue;
+
+            item.Code = normalizedCode;
+            if (item.Id == Guid.Empty)
+                item.Id = Guid.NewGuid();
+            item.PolicyVersionId = policyVersionId;
+            if (item.PolicyVersion is not null && _db.Entry(item.PolicyVersion).State == EntityState.Detached)
+                item.PolicyVersion = null!;
+
+            addedCoverage.Add(item);
+        }
+
+        var addedExclusions = new List<Exclusion>();
+        foreach (var item in exclusionList)
+        {
+            var normalizedCode = item.Code.Trim();
+            if (!exclusionSet.Add(normalizedCode))
+                continue;
+
+            item.Code = normalizedCode;
+            if (item.Id == Guid.Empty)
+                item.Id = Guid.NewGuid();
+            item.PolicyVersionId = policyVersionId;
+            if (item.PolicyVersion is not null && _db.Entry(item.PolicyVersion).State == EntityState.Detached)
+                item.PolicyVersion = null!;
+
+            addedExclusions.Add(item);
+        }
 
         if (addedCoverage.Count > 0)
             _db.CoverageItems.AddRange(addedCoverage);
@@ -110,10 +159,18 @@ public sealed class PolicyRepository : IPolicyRepository
         if (addedExclusions.Count > 0)
             _db.Exclusions.AddRange(addedExclusions);
 
-        await _db.SaveChangesAsync(ct);
+        if (addedCoverage.Count > 0 || addedExclusions.Count > 0)
+            await _db.SaveChangesAsync(ct);
 
         return new StructuredSeedResult(
             addedCoverage.Count, coverageList.Count - addedCoverage.Count,
             addedExclusions.Count, exclusionList.Count - addedExclusions.Count);
     }
+
+    private static DateTime NormalizeUtc(DateTime value) => value.Kind switch
+    {
+        DateTimeKind.Utc => value,
+        DateTimeKind.Local => value.ToUniversalTime(),
+        _ => DateTime.SpecifyKind(value, DateTimeKind.Utc)
+    };
 }

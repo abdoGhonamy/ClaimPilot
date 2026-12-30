@@ -50,9 +50,25 @@ public interface IClaimRepository
     Task<bool> HasDocumentsAsync(Guid claimId, CancellationToken ct);
 }
 
+public sealed record ExistingChunkSnapshot(
+    Guid ChunkId,
+    string Section,
+    string Clause,
+    string Content,
+    string ContentHash,
+    bool HasLegacyEmbedding,
+    IReadOnlySet<(string Provider, string Model)> EmbeddingKeys);
+
 public interface IChunkRepository
 {
     Task<bool> ExistsByHashAsync(string contentHash, CancellationToken ct);
+    Task<bool> ExistsByHashAsync(Guid policyVersionId, string contentHash, CancellationToken ct)
+        => ExistsByHashAsync(contentHash, ct);
+    Task<IReadOnlyList<ExistingChunkSnapshot>> GetExistingByVersionAndHashesAsync(
+        Guid policyVersionId,
+        IReadOnlyCollection<string> candidateHashes,
+        CancellationToken ct)
+        => Task.FromResult<IReadOnlyList<ExistingChunkSnapshot>>(Array.Empty<ExistingChunkSnapshot>());
     Task AddAsync(PolicyChunk chunk, CancellationToken ct);
     Task AddRangeAsync(IEnumerable<PolicyChunk> chunks, CancellationToken ct);
     Task SaveChangesAsync(CancellationToken ct);

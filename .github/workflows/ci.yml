@@ -31,7 +31,46 @@ jobs:
         run: dotnet build ClaimPilot.slnx -c Release --no-restore
 
       - name: Test (unit, no external services)
-        run: dotnet test tests/ClaimPilot.Tests/ClaimPilot.Tests.csproj -c Release --no-build
+        run: dotnet test tests/ClaimPilot.Tests/ClaimPilot.Tests.csproj -c Release --no-build --filter "Category!=Postgres"
+
+  postgres-persistence-tests:
+    name: PostgreSQL + pgvector persistence tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: claimpilot_test
+          POSTGRES_USER: claimpilot
+          POSTGRES_PASSWORD: claimpilot
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U claimpilot -d claimpilot_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+          cache: true
+          cache-dependency-path: "**/*.csproj"
+
+      - name: Restore
+        run: dotnet restore ClaimPilot.slnx
+
+      - name: Build (Release)
+        run: dotnet build ClaimPilot.slnx -c Release --no-restore
+
+      - name: Test (PostgreSQL + pgvector persistence)
+        env:
+          CLAIMPILOT_TEST_DB: Host=localhost;Port=5432;Database=claimpilot_test;Username=claimpilot;Password=claimpilot
+        run: dotnet test tests/ClaimPilot.Tests/ClaimPilot.Tests.csproj -c Release --no-build --filter "Category=Postgres"
 
   compose-validate:
     name: Validate docker-compose

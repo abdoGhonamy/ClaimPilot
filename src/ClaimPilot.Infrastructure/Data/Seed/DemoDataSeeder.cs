@@ -1,6 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
-
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -93,7 +90,8 @@ public sealed class DemoDataSeeder
                     Section = section.Title,
                     Clause = section.Clause,
                     Page = section.Page,
-                    ContentHash = Hash(section.Text),
+                    ContentHash = ClaimPilot.Domain.Services.PolicyContentHasher.ComputeCanonical(
+                        section.Title, section.Clause, section.Text),
                     TokenCount = EstimateTokens(section.Text)
                 };
 
@@ -102,12 +100,15 @@ public sealed class DemoDataSeeder
                     try
                     {
                         var result = await ollamaEmbeddings.EmbedAsync(section.Text, ct);
+                        if (!ClaimPilot.Infrastructure.Services.DeterministicEmbeddingGenerator.IsValidVector(result.Vector))
+                            throw new InvalidOperationException("Ollama returned an invalid embedding vector.");
+
                         chunk.Embedding = result.Vector;
                         chunk.Embeddings.Add(NewEmbedding(chunk, result));
                     }
                     catch (Exception ex)
                     {
-                        chunk.Embedding = DeterministicEmbedding(section.Text);
+                        chunk.Embedding = ClaimPilot.Infrastructure.Services.DeterministicEmbeddingGenerator.Generate(section.Text);
                         chunk.Embeddings.Add(NewLegacyOllamaEmbedding(chunk));
                         _logger.LogDebug(ex, "Embedding failed for {Clause}; using deterministic fallback.",
                             section.Clause);
@@ -115,7 +116,7 @@ public sealed class DemoDataSeeder
                 }
                 else
                 {
-                    chunk.Embedding = DeterministicEmbedding(section.Text);
+                    chunk.Embedding = ClaimPilot.Infrastructure.Services.DeterministicEmbeddingGenerator.Generate(section.Text);
                     chunk.Embeddings.Add(NewLegacyOllamaEmbedding(chunk));
                 }
 
@@ -183,7 +184,10 @@ public sealed class DemoDataSeeder
 
     private static PolicyChunkEmbedding NewLegacyOllamaEmbedding(PolicyChunk chunk) => new()
     {
-        PolicyChunk = chunk, Provider = "ollama", Model = "deterministic-local-fallback", Vector = chunk.Embedding!
+        PolicyChunk = chunk,
+        Provider = ClaimPilot.Infrastructure.Services.DeterministicEmbeddingGenerator.FallbackProviderName,
+        Model = ClaimPilot.Infrastructure.Services.DeterministicEmbeddingGenerator.FallbackModelName,
+        Vector = chunk.Embedding!
     };
 
     private async Task SeedGeminiEmbeddingsAsync(CancellationToken ct)
@@ -195,6 +199,12 @@ public sealed class DemoDataSeeder
             var missing = chunks.Where(x => x.Embeddings.All(e => e.Provider != provider.ProviderName)).ToList();
             if (missing.Count == 0) return;
             var vectors = await provider.EmbedBatchAsync(missing.Select(x => x.Content).ToList(), ct);
+            if (vectors.Length != missing.Count ||
+                vectors.Any(v => !ClaimPilot.Infrastructure.Services.DeterministicEmbeddingGenerator.IsValidVector(v.Vector)))
+            {
+                _logger.LogWarning("Gemini returned invalid embedding batch during seed; deferring Gemini vectors.");
+                return;
+            }
             for (var i = 0; i < missing.Count; i++) missing[i].Embeddings.Add(NewEmbedding(missing[i], vectors[i]));
             await _db.SaveChangesAsync(ct);
         }
@@ -208,8 +218,8 @@ public sealed class DemoDataSeeder
     {
         try
         {
-            await provider.EmbedAsync("probe", ct);
-            return true;
+            var probe = await provider.EmbedAsync("probe", ct);
+            return ClaimPilot.Infrastructure.Services.DeterministicEmbeddingGenerator.IsValidVector(probe.Vector);
         }
         catch
         {
@@ -266,41 +276,5 @@ public sealed class DemoDataSeeder
 
     private static DateTime ToUtc(DateTime value) => DateTime.SpecifyKind(value, DateTimeKind.Utc);
 
-    private static string Hash(string text)
-    {
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(text));
-        return Convert.ToHexString(bytes).ToLowerInvariant();
-    }
-
     private static int EstimateTokens(string text) => (int)Math.Ceiling(text.Length / 4d);
-
-    /// <summary>
-    /// Deterministic 768-dim embedding fallback so hybrid retrieval still returns
-    /// stable results when Ollama is not running during seeding.
-    /// </summary>
-    private static float[] DeterministicEmbedding(string text)
-    {
-        const int dims = 768;
-        var result = new float[dims];
-        uint hash = 2166136261;
-        foreach (var ch in text)
-        {
-            hash ^= ch;
-            hash *= 16777619;
-            result[hash % dims] += 1f;
-        }
-        for (var i = 1; i < text.Length; i++)
-        {
-            hash ^= (uint)text[i - 1] * 31u;
-            hash *= 16777619;
-            result[(hash + (uint)i) % dims] += 0.5f;
-        }
-
-        var norm = 0f;
-        foreach (var v in result) norm += v * v;
-        norm = MathF.Sqrt(norm);
-        if (norm == 0f) norm = 1f;
-        for (var i = 0; i < result.Length; i++) result[i] /= norm;
-        return result;
-    }
 }
