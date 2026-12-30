@@ -126,7 +126,14 @@ public sealed class ToolRegistryService : IToolRegistry
 
         var policy = await _policies.GetByPolicyNumberAsync(policyNumber, ct)
             ?? throw new DomainException($"Policy '{policyNumber}' not found.");
-        var version = await _policies.GetApplicableVersionAsync(policy.Id, incidentDate, ct)
+        // Agent inputs may contain only the calendar date. The supervisor already
+        // resolved the exact incident time and pinned the wording for this run.
+        var pinned = await _db.AdjudicationRuns.AsNoTracking().Where(r => r.Id == runId)
+            .Select(r => r.PolicyVersionId).SingleOrDefaultAsync(ct);
+        var version = (pinned.HasValue
+            ? await _db.PolicyVersions.AsNoTracking().SingleOrDefaultAsync(
+                v => v.Id == pinned.Value && v.PolicyId == policy.Id, ct)
+            : await _policies.GetApplicableVersionAsync(policy.Id, incidentDate, ct))
             ?? throw new PolicyVersionNotFoundException(policyNumber, incidentDate);
 
         var coverage = await _policies.GetCoverageItemsAsync(version.Id, ct);

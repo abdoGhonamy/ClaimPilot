@@ -1,6 +1,5 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 
@@ -18,7 +17,7 @@ public sealed class DocumentIngestionService(
     AppDbContext db, IPolicyRepository policies, IChunkRepository chunks,
     IEmbeddingProviderResolver providers, IEnumerable<IFileTextExtractor> extractors,
     IChunkingStrategy chunking, ILogger<DocumentIngestionService> logger,
-    IConfiguration? configuration = null) : IDocumentIngestionService
+    IAiPipelineContext? pipelineContext = null) : IDocumentIngestionService
 {
     private sealed record Part(IngestedChunkPayload Text, string[] Hashes)
     {
@@ -37,6 +36,7 @@ public sealed class DocumentIngestionService(
     {
         ct.ThrowIfCancellationRequested();
         var batchId = Guid.NewGuid();
+        using var providerRun = pipelineContext?.BeginRun(batchId.ToString(), correlationId);
         var result = new IngestionResult
         {
             BatchId = batchId, DocumentReference = fileName, Status = DocumentStatus.Failed, CorrelationId = correlationId
@@ -140,7 +140,7 @@ public sealed class DocumentIngestionService(
 
     private async Task PrepareVectorsAsync(Part[] parts, CancellationToken ct)
     {
-        if (!string.Equals(configuration?["AI:Provider"], "Deterministic", StringComparison.OrdinalIgnoreCase))
+        if (pipelineContext?.IsDeterministic != true)
         {
             foreach (var pipeline in new[] { AiPipeline.Ollama, AiPipeline.Gemini })
             {

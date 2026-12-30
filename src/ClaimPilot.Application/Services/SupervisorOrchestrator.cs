@@ -56,6 +56,8 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
     private readonly AnomalyDetectorAgent _anomalies;
     private readonly AdjudicationDrafterAgent _drafter;
 
+    private readonly IAiPipelineContext? _pipeline;
+
     public SupervisorOrchestrator(
         IOptions<OrchestratorOptions> options,
         IPolicyRepository policies,
@@ -71,8 +73,10 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
         ExclusionAnalystAgent exclusions,
         AnomalyDetectorAgent anomalies,
         AdjudicationDrafterAgent drafter,
-        ILogger<SupervisorOrchestrator> logger)
+        ILogger<SupervisorOrchestrator> logger,
+        IAiPipelineContext? pipeline = null)
     {
+        _pipeline = pipeline;
         _options = options.Value;
         _policies = policies;
         _claims = claims;
@@ -107,6 +111,8 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
         var runCt = timeoutCts.Token;
 
         var run = await _claims.CreateRunAsync(claimId, runCt);
+        using var providerRun = _pipeline?.BeginRun(run.Id.ToString(), correlationId);
+        run.CorrelationId = correlationId;
         var agentRuns = new List<AgentRun>();
         var anomalies = new List<AnomalyDto>();
         var iteration = 0;

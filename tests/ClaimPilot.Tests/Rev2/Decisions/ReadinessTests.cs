@@ -22,7 +22,7 @@ public sealed class ReadinessTests
         var items = new List<CoverageItem>();
         CoverageItem Term(CoverageType type, decimal? amount, bool active = true) => new()
         {
-            PolicyVersion = null!, Code = "test", Name = "test", Amount = amount, Type = type, IsActive = active
+            Code = "test", Name = "test", Amount = amount, Type = type, IsActive = active
         };
         var request = new ComputationRequest { ClaimAmount = 6200 };
         Assert.False(engine.Compute(request).Sufficient);

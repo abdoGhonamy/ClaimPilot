@@ -15,6 +15,7 @@ using ClaimPilot.Infrastructure.Services;
 
 namespace ClaimPilot.Tests.Rev2.Providers;
 
+[Collection("Rev2 Postgres")]
 public sealed class RetrievalPostgresTests
 {
     private sealed class PostgresFactAttribute : FactAttribute
