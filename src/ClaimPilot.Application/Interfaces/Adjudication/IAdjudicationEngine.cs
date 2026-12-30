@@ -9,6 +9,8 @@ namespace ClaimPilot.Application.Interfaces.Adjudication;
 public sealed record ComputationRequest
 {
     public required decimal ClaimAmount { get; init; }
+    // Pure callers can supply pricing directly. Workflows pass the version's explicit readiness.
+    public bool? HasStructuredCoverage { get; init; }
     public decimal? Deductible { get; init; }
     public decimal? CoinsuranceRate { get; init; }
     public decimal? CoverageLimit { get; init; }

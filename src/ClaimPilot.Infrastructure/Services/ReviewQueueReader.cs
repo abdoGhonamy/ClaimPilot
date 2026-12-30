@@ -2,6 +2,8 @@ using ClaimPilot.Application.Interfaces.Repositories;
 using ClaimPilot.Application.Interfaces.Review;
 using ClaimPilot.Application.Interfaces.Trace;
 using ClaimPilot.Domain.Enums;
+using ClaimPilot.Application.Services;
+using ClaimPilot.Domain.Exceptions;
 
 namespace ClaimPilot.Infrastructure.Services;
 
@@ -61,7 +63,7 @@ internal sealed class ReviewQueueReader : IApprovalQueueReader
             item.SLADeadline,
             item.AssignedTo,
             OriginalDraftJson: item.History.FirstOrDefault(h => h.Action == ApprovalAction.Created)?.NewState ?? item.Summary,
-            CurrentDraftJson: item.Status == ApprovalStatus.Edited ? item.Summary : item.Summary,
+            CurrentDraftJson: item.Summary,
             EditedDraftJson: item.History.LastOrDefault(h => h.Action == ApprovalAction.Edited)?.NewState ?? string.Empty,
             ProposedAmount: ExtractAmount(item.Summary),
             item.CreatedAt,
@@ -72,15 +74,7 @@ internal sealed class ReviewQueueReader : IApprovalQueueReader
 
     private static decimal? ExtractAmount(string? summary)
     {
-        if (string.IsNullOrWhiteSpace(summary) || !summary.StartsWith('{')) return null;
-        try
-        {
-            using var doc = System.Text.Json.JsonDocument.Parse(summary);
-            if (doc.RootElement.TryGetProperty("proposed_amount", out var amount) &&
-                amount.ValueKind == System.Text.Json.JsonValueKind.Number)
-                return amount.GetDecimal();
-        }
-        catch (System.Text.Json.JsonException) { }
-        return null;
+        try { return ReviewDraft.Parse(summary, allowIncomplete: true).Amount; }
+        catch (InvalidStateTransitionException) { return null; }
     }
 }

@@ -59,6 +59,21 @@ public sealed class DeterministicAdjudicationEngine : IAdjudicationEngine
             };
         }
 
+        if (request.HasStructuredCoverage == false ||
+            (request.Deductible is null && request.CoinsuranceRate is null && request.CoverageLimit is null))
+        {
+            const string reason = "Required structured coverage terms are missing for the applicable policy version. Manual review is required.";
+            steps.Add(new ComputationStep
+            {
+                Step = "missing_structured_coverage", Description = "Missing structured coverage", Detail = reason
+            });
+            return new Computation
+            {
+                ClaimAmount = request.ClaimAmount, Payable = 0, Sufficient = false,
+                StepTrace = steps, InsufficiencyReason = reason
+            };
+        }
+
         if (request.Deductible is { } deductible)
         {
             remaining -= deductible;
