@@ -15,11 +15,13 @@ namespace ClaimPilot.Infrastructure.Services;
 public sealed class OllamaEmbeddingProvider : IEmbeddingProvider
 {
     private readonly HttpClient _http;
+    private readonly bool _offline;
     private readonly OllamaOptions _options;
     private readonly ILogger<OllamaEmbeddingProvider> _logger;
 
-    public OllamaEmbeddingProvider(HttpClient http, IOptions<OllamaOptions> options, ILogger<OllamaEmbeddingProvider> logger)
+    public OllamaEmbeddingProvider(HttpClient http, IOptions<OllamaOptions> options, ILogger<OllamaEmbeddingProvider> logger, IAiPipelineContext? pipeline = null)
     {
+        _offline = pipeline?.IsDeterministic == true;
         _http = http;
         _http.BaseAddress = new Uri(options.Value.BaseUrl);
         _http.Timeout = options.Value.Timeout;
@@ -40,7 +42,11 @@ public sealed class OllamaEmbeddingProvider : IEmbeddingProvider
 
     private async Task<EmbeddingResult> EmbedOneAsync(string text, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        if (_offline) throw new InvalidOperationException("Remote embeddings disabled in deterministic mode.");
+        ArgumentException.ThrowIfNullOrWhiteSpace(text);
         var request = new { model = _options.EmbeddingModel, prompt = text };
+        await using var usage = new ProviderCallUsage(UsageRecorded, "embedding", ProviderName, ModelName);
         using var response = await _http.PostAsJsonAsync("/api/embeddings", request, ct);
         response.EnsureSuccessStatusCode();
 
@@ -50,27 +56,20 @@ public sealed class OllamaEmbeddingProvider : IEmbeddingProvider
             : Array.Empty<float>();
 
         var promptTokens = body.TryGetProperty("prompt_eval_count", out var pec) ? pec.GetInt32() : (int?)null;
-        RaiseUsage(promptTokens ?? 0, ct);
+        usage.Input = promptTokens ?? 0;
+        EmbeddingValidation.Validate(vector);
 
         return new EmbeddingResult(vector, promptTokens, ModelName, ProviderName);
     }
 
     private async Task<EmbeddingResult[]> EmbedManyAsync(IReadOnlyList<string> texts, CancellationToken ct)
     {
+        EmbeddingValidation.ValidateBatch(texts, ct);
         var results = new EmbeddingResult[texts.Count];
         for (var i = 0; i < texts.Count; i++)
         {
             results[i] = await EmbedOneAsync(texts[i], ct);
         }
         return results;
-    }
-
-    private void RaiseUsage(int input, CancellationToken ct)
-    {
-        var handler = UsageRecorded;
-        if (handler is null) return;
-
-        var record = new UsageRecord("embedding", ProviderName, ModelName, input, 0, input, 0m, DateTime.UtcNow);
-        handler(record, ct).GetAwaiter().GetResult();
     }
 }

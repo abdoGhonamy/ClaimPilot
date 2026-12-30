@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging;
 
 using Npgsql;
 using Pgvector;
@@ -58,11 +59,24 @@ public static class DependencyInjection
         services.Configure<OllamaOptions>(configuration.GetSection("Ollama"));
         services.Configure<GeminiOptions>(configuration.GetSection("Gemini"));
 
-        services.AddHttpClient<OllamaLLMProvider>();
-        services.AddHttpClient<OllamaEmbeddingProvider>();
-        services.AddHttpClient<GeminiLLMProvider>();
-        services.AddHttpClient<GeminiEmbeddingProvider>();
-        services.AddSingleton<AiPipelineContext>();
+        // One stable instance per event source. Recycle pooled connections
+        // instead of retaining short-lived factory handlers in singleton providers.
+        void RegisterLeaf<T>() where T : class
+        {
+            var name = typeof(T).Name;
+            services.AddHttpClient(name)
+                .UseSocketsHttpHandler((handler, _) => handler.PooledConnectionLifetime = TimeSpan.FromMinutes(5))
+                .SetHandlerLifetime(Timeout.InfiniteTimeSpan)
+                .AddAsKeyed(ServiceLifetime.Singleton);
+            services.AddSingleton(sp => ActivatorUtilities.CreateInstance<T>(
+                sp, sp.GetRequiredKeyedService<HttpClient>(name)));
+        }
+
+        RegisterLeaf<OllamaLLMProvider>();
+        RegisterLeaf<OllamaEmbeddingProvider>();
+        RegisterLeaf<GeminiLLMProvider>();
+        RegisterLeaf<GeminiEmbeddingProvider>();
+        services.AddSingleton(new AiPipelineContext(configuration["AI:Provider"]));
         services.AddSingleton<IAiPipelineContext>(sp => sp.GetRequiredService<AiPipelineContext>());
         services.AddSingleton<EmbeddingProviderResolver>();
         services.AddSingleton<IEmbeddingProviderResolver>(sp => sp.GetRequiredService<EmbeddingProviderResolver>());
@@ -76,7 +90,13 @@ public static class DependencyInjection
         // uses IEmbeddingProviderResolver and never mixes provider vector spaces.
         services.AddSingleton<IEmbeddingProvider>(sp => sp.GetRequiredService<OllamaEmbeddingProvider>());
 
-        services.AddHostedService<UsageEventForwarder>();
+        services.AddSingleton(sp => new UsageEventForwarder(
+            [sp.GetRequiredService<OllamaLLMProvider>(), sp.GetRequiredService<GeminiLLMProvider>(),
+             sp.GetRequiredService<DeterministicLLMProvider>()],
+            [sp.GetRequiredService<OllamaEmbeddingProvider>(), sp.GetRequiredService<GeminiEmbeddingProvider>()],
+            sp.GetRequiredService<IServiceScopeFactory>(), sp.GetRequiredService<ILogger<UsageEventForwarder>>(),
+            sp.GetRequiredService<IAiPipelineContext>()));
+        services.AddHostedService(sp => sp.GetRequiredService<UsageEventForwarder>());
         return services;
     }
 

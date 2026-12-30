@@ -12,6 +12,7 @@ using ClaimPilot.Application.Interfaces.Review;
 using ClaimPilot.Application.Interfaces.Trace;
 using ClaimPilot.Application.Services.Agents;
 using ClaimPilot.Domain.Entities;
+using ClaimPilot.Domain.Services;
 using ClaimPilot.Domain.Enums;
 using ClaimPilot.Domain.Exceptions;
 using ClaimPilot.Domain.ValueObjects;
@@ -55,6 +56,8 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
     private readonly AnomalyDetectorAgent _anomalies;
     private readonly AdjudicationDrafterAgent _drafter;
 
+    private readonly IAiPipelineContext? _pipeline;
+
     public SupervisorOrchestrator(
         IOptions<OrchestratorOptions> options,
         IPolicyRepository policies,
@@ -70,8 +73,10 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
         ExclusionAnalystAgent exclusions,
         AnomalyDetectorAgent anomalies,
         AdjudicationDrafterAgent drafter,
-        ILogger<SupervisorOrchestrator> logger)
+        ILogger<SupervisorOrchestrator> logger,
+        IAiPipelineContext? pipeline = null)
     {
+        _pipeline = pipeline;
         _options = options.Value;
         _policies = policies;
         _claims = claims;
@@ -106,6 +111,8 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
         var runCt = timeoutCts.Token;
 
         var run = await _claims.CreateRunAsync(claimId, runCt);
+        using var providerRun = _pipeline?.BeginRun(run.Id.ToString(), correlationId);
+        run.CorrelationId = correlationId;
         var agentRuns = new List<AgentRun>();
         var anomalies = new List<AnomalyDto>();
         var iteration = 0;
@@ -136,7 +143,7 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
                 JsonSerializer.Serialize(new { version = version.Version, effective_date = version.EffectiveDate }), runCt);
 
             var coverageItems = await _policies.GetCoverageItemsAsync(version.Id, runCt);
-            var limit = coverageItems.FirstOrDefault(c => c.Type == CoverageType.Limit)?.Amount;
+            var readiness = PolicyReadiness.Evaluate(coverageItems);
 
             state = new RequestState
             {
@@ -144,7 +151,7 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
                 VersionId = version.Id,
                 Version = version.Version,
                 EffectiveDate = version.EffectiveDate,
-                PolicyLimit = limit,
+                PolicyLimit = readiness.ActiveLimit,
                 CoverageItems = coverageItems,
                 Exclusions = await _policies.GetExclusionsAsync(version.Id, runCt)
             };
@@ -165,12 +172,16 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
             var computation = _engine.Compute(new ComputationRequest
             {
                 ClaimAmount = claim.ClaimAmount,
-                Deductible = state.CoverageItems.FirstOrDefault(c => c.Type == CoverageType.Deductible)?.Amount,
-                CoinsuranceRate = state.CoverageItems.FirstOrDefault(c => c.Type == CoverageType.Coinsurance)?.PercentageRate,
-                CoverageLimit = state.CoverageItems.FirstOrDefault(c => c.Type == CoverageType.Limit)?.Amount,
+                Deductible = readiness.ActiveDeductible,
+                CoinsuranceRate = readiness.ActiveCoinsuranceRate,
+                CoverageLimit = readiness.ActiveLimit,
+                HasStructuredCoverage = readiness.IsAdjudicationReady,
                 ApplicableExclusions = state.ApplicableExclusions.Select(a => a.Code).ToList()
             });
 
+            if (computation.StepTrace.Any(s => s.Step == "missing_structured_coverage"))
+                anomalies.Add(new AnomalyDto("missing_structured_coverage", AnomalySeverity.Warning,
+                    computation.InsufficiencyReason!, $"Policy version {version.Version}"));
             state.Computation = computation;
             await PersistComputationAsync(run, computation, correlationId, runCt);
 
@@ -186,10 +197,7 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
             iteration++;
 
             // --- Human review gate. draft_adjudication does not auto-finalize.
-            var drafted = JsonDocument.Parse(draftResult.Result.Output);
-            var proposedAmount = drafted.RootElement.TryGetProperty("proposed_amount", out var amt) && amt.ValueKind == JsonValueKind.Number
-                ? amt.GetDecimal()
-                : computation.Payable;
+            decimal? proposedAmount = computation.Sufficient ? computation.Payable : null;
 
             var item = new ApprovalItem
             {
@@ -198,7 +206,7 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
                 Status = ApprovalStatus.Pending,
                 Priority = ComputePriority(claim, state.PolicyLimit),
                 SLADeadline = ComputeDeadline(ComputePriority(claim, state.PolicyLimit)),
-                AssignedTo = AssignmentRouter.Compute(ComputePriority(claim, state.PolicyLimit), proposedAmount, _authority),
+                AssignedTo = AssignmentRouter.Compute(ComputePriority(claim, state.PolicyLimit), proposedAmount ?? claim.ClaimAmount, _authority),
                 AssignedAt = DateTime.UtcNow,
                 Title = $"Decision required — {claim.ClaimNumber}",
                 Summary = draftResult.Result.Output
@@ -234,7 +242,7 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
                 ProposedPayout = proposedAmount,
                 Status = "completed",
                 Degraded = false,
-                Summary = "Recommendation ready for human review.",
+                Summary = computation.Sufficient ? "Recommendation ready for human review." : computation.InsufficiencyReason!,
                 AnomalySummary = anomalies.Select(a => $"{a.Type}: {a.Description}").ToList(),
                 IterationsUsed = iteration
             };
@@ -393,8 +401,9 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
         };
         if (state.Computation is { } c)
         {
-            dict["computation_payable"] = c.Payable.ToString();
-            dict["computation_excluded"] = c.InsufficiencyReason?.Contains("exclusion", StringComparison.OrdinalIgnoreCase) == true ? "true" : "false";
+            dict["computation_reason"] = c.InsufficiencyReason ?? string.Empty;
+            dict["computation_payable"] = c.Payable.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            dict["computation_excluded"] = c.StepTrace.Any(s => s.Step == "exclusion") ? "true" : "false";
             dict["computation_insufficient"] = c.Sufficient ? "false" : "true";
             dict["computation_citations"] = JsonSerializer.Serialize(BuildCitations(state));
         }

@@ -50,9 +50,14 @@ public interface IClaimRepository
     Task<bool> HasDocumentsAsync(Guid claimId, CancellationToken ct);
 }
 
+public sealed record EmbeddingKey(string Provider, string Model);
+public sealed record StoredChunk(Guid Id, string Section, string Clause, string Content, string ContentHash,
+    IReadOnlyList<EmbeddingKey> Embeddings);
+
 public interface IChunkRepository
 {
-    Task<bool> ExistsByHashAsync(string contentHash, CancellationToken ct);
+    Task<IReadOnlyList<StoredChunk>> GetByVersionAndHashesAsync(Guid policyVersionId, IReadOnlyCollection<string> hashes, CancellationToken ct);
+    Task<bool> ExistsByHashAsync(Guid policyVersionId, string contentHash, CancellationToken ct);
     Task AddAsync(PolicyChunk chunk, CancellationToken ct);
     Task AddRangeAsync(IEnumerable<PolicyChunk> chunks, CancellationToken ct);
     Task SaveChangesAsync(CancellationToken ct);
@@ -60,6 +65,9 @@ public interface IChunkRepository
 
 public interface IApprovalRepository
 {
+    // Persistent implementations lock the item and commit all review writes together.
+    Task<T> ExecuteReviewAsync<T>(Guid id, Func<Task<T>> operation, CancellationToken ct) => operation();
+
     Task<ApprovalItem?> GetAsync(Guid id, CancellationToken ct, bool includeHistory = false);
     Task<ApprovalItem> AddAsync(ApprovalItem item, CancellationToken ct);
     Task AddHistoryAsync(ApprovalHistory history, CancellationToken ct);

@@ -14,9 +14,10 @@ namespace ClaimPilot.Application.Services;
 /// Implements the approval queue state machine.
 ///
 /// Valid:
-///   Pending → Approved | Rejected | Edited
-///   Edited  → Pending (re-review)
-///   Pending → Pending (re-review / reassign / escalate)
+///   Pending   → Approved | Rejected | Edited | Escalated
+///   Escalated → Edited | Rejected | Escalated | Pending (re-review of complete draft)
+///   Edited    → Pending (re-review)
+///   Pending   → Pending (re-review / reassign)
 ///
 /// Invalid without supervisor workflow:
 ///   Approved → Approved | Rejected
@@ -39,29 +40,37 @@ public sealed class ApprovalService : IApprovalService
         _logger = logger;
     }
 
-    public async Task<ReviewActionResult> ApproveAsync(Guid id, ApproveRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> ApproveAsync(Guid id, ApproveRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => ApproveCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> ApproveCoreAsync(Guid id, ApproveRequest req, CancellationToken ct)
     {
         var item = await GetOrThrowAsync(id, ct);
         RequireState(item, ApprovalStatus.Pending);
 
+        var decision = await RequireDraftAsync(item, ct);
+        EnsureConsistent(item, decision);
         var before = State(item);
         item.Status = ApprovalStatus.Approved;
         item.ReviewedAt = DateTime.UtcNow;
         await AppendHistoryAsync(item, ApprovalAction.Approved, req.ReviewerId, req.Comment,
             before, State(item), ct);
 
-        await FinalizeDecisionAsync(item, req.ReviewerId, req.Comment, ct);
+        await FinalizeDecisionAsync(item, decision, req.ReviewerId, req.Comment, ct);
 
         return new ReviewActionResult(item.Id, item.Status, item.RunId);
     }
 
-    public async Task<ReviewActionResult> RejectAsync(Guid id, RejectRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> RejectAsync(Guid id, RejectRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => RejectCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> RejectCoreAsync(Guid id, RejectRequest req, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.Comment))
             throw new InvalidStateTransitionException("Rejection requires a comment.");
 
         var item = await GetOrThrowAsync(id, ct);
-        RequireState(item, ApprovalStatus.Pending);
+        RequirePendingOrEscalated(item);
 
         var before = State(item);
         item.Status = ApprovalStatus.Rejected;
@@ -72,7 +81,10 @@ public sealed class ApprovalService : IApprovalService
         return new ReviewActionResult(item.Id, item.Status, item.RunId);
     }
 
-    public async Task<ReviewActionResult> EditAsync(Guid id, EditRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> EditAsync(Guid id, EditRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => EditCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> EditCoreAsync(Guid id, EditRequest req, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.Comment))
             throw new InvalidStateTransitionException("Edit requires a comment.");
@@ -80,10 +92,15 @@ public sealed class ApprovalService : IApprovalService
             throw new InvalidStateTransitionException("Edit requires an edited decision.");
 
         var item = await GetOrThrowAsync(id, ct);
-        RequireState(item, ApprovalStatus.Pending);
+        RequirePendingOrEscalated(item);
 
+        var edited = ReviewDraft.Parse(req.EditedDecisionJson, req.EditedAmount);
+        var decision = await RequireDraftAsync(item, ct);
         var before = State(item);
         var original = item.Summary;
+        decision.DecisionType = edited.Type;
+        decision.ApprovedAmount = edited.Amount;
+        decision.Rationale = req.EditedDecisionJson;
         item.Status = ApprovalStatus.Edited;
         item.ReviewedAt = DateTime.UtcNow;
         item.Summary = req.EditedDecisionJson;
@@ -92,18 +109,30 @@ public sealed class ApprovalService : IApprovalService
         await AppendHistoryAsync(item, ApprovalAction.Edited, req.ReviewerId, req.Comment,
             before, State(item), ct, editDiff: diff);
 
-        return new ReviewActionResult(item.Id, ApprovalStatus.Pending, item.RunId);
+        return new ReviewActionResult(item.Id, item.Status, item.RunId);
     }
 
-    private async Task FinalizeDecisionAsync(ApprovalItem item, string reviewerId, string? comment, CancellationToken ct)
+    private async Task<Decision> RequireDraftAsync(ApprovalItem item, CancellationToken ct)
     {
-        var decision = await _claims.GetDecisionForRunAsync(item.RunId ?? Guid.Empty, ct);
-        if (decision is null)
-        {
-            _logger.LogWarning("Approval {ApprovalId} approved but no draft decision found for run {RunId}", item.Id, item.RunId);
-            return;
-        }
+        if (item.RunId is not { } runId ||
+            await _claims.GetDecisionForRunAsync(runId, ct) is not { IsFinal: false } decision ||
+            decision.AdjudicationRun.ClaimId != item.ClaimId || decision.AdjudicationRun.FinalDecisionId != null)
+            throw new InvalidStateTransitionException("A non-final draft for this claim is required.");
+        return decision;
+    }
 
+    private static void EnsureConsistent(ApprovalItem item, Decision decision)
+    {
+        if (decision.DecisionType == DecisionType.InsufficientInformation || decision.ApprovedAmount is null)
+            throw new InvalidStateTransitionException("Edit the incomplete draft and re-review it before approval.");
+        var draft = ReviewDraft.Parse(item.Summary);
+        if (decision.DecisionType != draft.Type || decision.ApprovedAmount != draft.Amount)
+            throw new InvalidStateTransitionException("The stored decision and review summary disagree.");
+    }
+
+    private async Task FinalizeDecisionAsync(ApprovalItem item, Decision decision, string reviewerId,
+        string? comment, CancellationToken ct)
+    {
         decision.IsFinal = true;
         decision.ApprovalItemId = item.Id;
         var run = decision.AdjudicationRun;
@@ -134,18 +163,26 @@ public sealed class ApprovalService : IApprovalService
     {
         var claim = decision.AdjudicationRun?.Claim;
         var @ref = claim is null ? decision.AdjudicationRunId.ToString() : $"{claim.ClaimNumber} ({claim.PolicyNumber})";
-        var head = decision.DecisionType == DecisionType.Approve
-            ? $"We have approved your claim {claim?.ClaimNumber} under policy {claim?.PolicyNumber}."
-            : $"We have denied your claim {claim?.ClaimNumber} under policy {claim?.PolicyNumber}.";
-        var money = decision.ApprovedAmount is { } amt ? $" The approved amount is {amt.ToString("C", System.Globalization.CultureInfo.GetCultureInfo("en-US"))}." : string.Empty;
+        var body = decision.DecisionType == DecisionType.Approve
+            ? $"We have approved your claim {claim?.ClaimNumber} under policy {claim?.PolicyNumber}." +
+              (decision.ApprovedAmount is { } amt
+                  ? $" The approved amount is {amt.ToString("C", System.Globalization.CultureInfo.GetCultureInfo("en-US"))}."
+                  : string.Empty)
+            : $"We have denied your claim {claim?.ClaimNumber} under policy {claim?.PolicyNumber}. No payout is approved.";
         var note = string.IsNullOrWhiteSpace(comment) ? string.Empty : $" Reviewer note: {comment.Trim()}";
-        return $"Re: {(@ref)}\n{head}{money}{note}\nThis is the final decision issued after human review.";
+        return $"Re: {(@ref)}\n{body}{note}\nThis is the final decision issued after human review.";
     }
 
-    public async Task<ReviewActionResult> ReReviewAsync(Guid id, ReReviewRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> ReReviewAsync(Guid id, ReReviewRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => ReReviewCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> ReReviewCoreAsync(Guid id, ReReviewRequest req, CancellationToken ct)
     {
         var item = await GetOrThrowAsync(id, ct);
 
+        if (item.Status is not (ApprovalStatus.Pending or ApprovalStatus.Edited or ApprovalStatus.Escalated))
+            throw new InvalidStateTransitionException("A closed decision cannot return to review.");
+        EnsureConsistent(item, await RequireDraftAsync(item, ct));
         var before = State(item);
         item.Status = ApprovalStatus.Pending;
         await AppendHistoryAsync(item, ApprovalAction.ReReview, req.ReviewerId, req.Comment,
@@ -154,7 +191,10 @@ public sealed class ApprovalService : IApprovalService
         return new ReviewActionResult(item.Id, item.Status, item.RunId);
     }
 
-    public async Task<ReviewActionResult> AssignAsync(Guid id, AssignRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> AssignAsync(Guid id, AssignRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => AssignCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> AssignCoreAsync(Guid id, AssignRequest req, CancellationToken ct)
     {
         var item = await GetOrThrowAsync(id, ct);
 
@@ -167,11 +207,14 @@ public sealed class ApprovalService : IApprovalService
         return new ReviewActionResult(item.Id, item.Status, item.RunId);
     }
 
-    public async Task<ReviewActionResult> EscalateAsync(Guid id, EscalateRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> EscalateAsync(Guid id, EscalateRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => EscalateCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> EscalateCoreAsync(Guid id, EscalateRequest req, CancellationToken ct)
     {
         var item = await GetOrThrowAsync(id, ct);
 
-        RequireState(item, ApprovalStatus.Pending);
+        RequirePendingOrEscalated(item);
 
         var callerRoles = req.ReviewerRoles ?? Array.Empty<string>();
         var nextAssignee = callerRoles.Any(r => r is "Supervisor" or "Director")
@@ -188,7 +231,10 @@ public sealed class ApprovalService : IApprovalService
         return new ReviewActionResult(item.Id, item.Status, item.RunId);
     }
 
-    public async Task<ReviewActionResult> OverridePriorityAsync(Guid id, PriorityOverrideRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> OverridePriorityAsync(Guid id, PriorityOverrideRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => OverridePriorityCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> OverridePriorityCoreAsync(Guid id, PriorityOverrideRequest req, CancellationToken ct)
     {
         var item = await GetOrThrowAsync(id, ct);
 
@@ -218,6 +264,15 @@ public sealed class ApprovalService : IApprovalService
         {
             throw new InvalidStateTransitionException(
                 $"Approval item {item.Id} is in state {item.Status}; {expected} required.");
+        }
+    }
+
+    private static void RequirePendingOrEscalated(ApprovalItem item)
+    {
+        if (item.Status is not (ApprovalStatus.Pending or ApprovalStatus.Escalated))
+        {
+            throw new InvalidStateTransitionException(
+                $"Approval item {item.Id} is in state {item.Status}; Pending or Escalated required.");
         }
     }
 

@@ -8,7 +8,7 @@ using ClaimPilot.Application.Interfaces.AI;
 using ClaimPilot.Application.Interfaces.Repositories;
 using ClaimPilot.Application.Interfaces.Retrieval;
 using ClaimPilot.Application.Interfaces.Trace;
-using ClaimPilot.Domain.Entities;
+using ClaimPilot.Domain.Services;
 using ClaimPilot.Domain.Exceptions;
 
 namespace ClaimPilot.Application.Services;
@@ -24,7 +24,7 @@ public sealed class AskService
     private readonly ILLMProvider _llm;
     private readonly IPolicyRepository _policies;
     private readonly ITraceService _trace;
-    private readonly IUsageTracker _usage;
+    private readonly TimeProvider _clock;
     private readonly IAiPipelineContext _pipeline;
     private readonly ILogger<AskService> _logger;
 
@@ -35,91 +35,86 @@ public sealed class AskService
         ITraceService trace,
         IUsageTracker usage,
         IAiPipelineContext pipeline,
-        ILogger<AskService> logger)
+        ILogger<AskService> logger, TimeProvider? clock = null)
     {
         _retrieval = retrieval;
         _llm = llm;
         _policies = policies;
         _trace = trace;
-        _usage = usage;
+        _clock = clock ?? TimeProvider.System;
         _pipeline = pipeline;
         _logger = logger;
     }
 
     public async Task<AskResult> AskAsync(string question, string policyNumber, DateTime? incidentDate, CancellationToken ct)
     {
-        _pipeline.Select(AiPipeline.Gemini);
-        return await AskAsyncCore(question, policyNumber, incidentDate, true, ct);
-    }
-
-    private async Task<AskResult> AskAsyncCore(string question, string policyNumber, DateTime? incidentDate,
-        bool allowPipelineRestart, CancellationToken ct)
-    {
+        using var scope = _pipeline.BeginRun();
+        ct.ThrowIfCancellationRequested();
         var policy = await _policies.GetByPolicyNumberAsync(policyNumber, ct)
             ?? throw new DomainException($"Policy '{policyNumber}' not found.");
-
-        PolicyVersion selected;
-        if (incidentDate.HasValue)
-        {
-            selected = await _policies.GetApplicableVersionAsync(policy.Id, incidentDate.Value, ct)
-                ?? throw new PolicyVersionNotFoundException(policyNumber, incidentDate.Value);
-        }
-        else
-        {
-            var versions = await _policies.GetVersionsAsync(policy.Id, ct);
-            selected = versions.OrderByDescending(v => v.EffectiveDate).First();
-        }
-
-        var selectedPipeline = _pipeline.Current;
-        var result = await _retrieval.RetrieveAsync(new RetrievalQuery
+        var reference = ApplicableVersionRule.ReferenceDate(incidentDate, _clock);
+        var selected = await _policies.GetApplicableVersionAsync(policy.Id, reference, ct)
+            ?? throw new PolicyVersionNotFoundException(policyNumber, reference);
+        var query = new RetrievalQuery
         {
             PolicyId = policy.Id,
             PolicyVersionId = selected.Id,
             Question = question,
             TopK = 6
-        }, ct);
+        };
 
-        // A provider failure during retrieval changes the entire pipeline before
-        // generation. Restart from retrieval so Gemini vectors are never paired
-        // with an Ollama answer (or the reverse).
-        if (allowPipelineRestart && selectedPipeline != _pipeline.Current)
-            return await AskAsyncCore(question, policyNumber, incidentDate, false, ct);
-
-        await _trace.WriteAsync(result.RetrievalTraceId, "Retrieval", "completed",
-            selected.Id.ToString(),
-            message: $"Asked '{question}' — matched {result.Chunks.Count} chunks from version {selected.Version}",
-            ct: ct);
-
-        if (!result.Sufficient || result.Chunks.Count == 0)
+        // One pinned query, at most one restart. A retrieval fallback already
+        // returned evidence from the selected provider and needs no second fetch.
+        for (var attempt = 0; ; attempt++)
         {
-            var refusal = "Not enough information in the policy corpus to determine this.";
+            ct.ThrowIfCancellationRequested();
+            var result = await _retrieval.RetrieveAsync(query, ct);
+            ct.ThrowIfCancellationRequested();
+            var runId = _pipeline.RunId ?? result.RetrievalTraceId;
+            await _trace.WriteAsync(runId, "Retrieval", "completed", selected.Id.ToString(),
+                message: $"Matched {result.Chunks.Count} chunks from version {selected.Version} via {_pipeline.Current}",
+                ct: ct);
+
+            if (!result.Sufficient || result.Chunks.Count == 0)
+                return Refusal(runId, "Corpus lacks information to answer the question.");
+
+            LLMResult completion;
+            try
+            {
+                completion = await GenerateAsync(question, result, ct);
+            }
+            catch (Exception ex)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (attempt == 0 && !_pipeline.IsDeterministic && _pipeline.Current == AiPipeline.Gemini
+                    && ex is HttpRequestException or JsonException or InvalidOperationException
+                        or IOException or OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Gemini failed. Retrieving fresh evidence on Ollama.");
+                    _pipeline.Select(AiPipeline.Ollama, ex.GetType().Name);
+                    continue;
+                }
+                _logger.LogWarning(ex, "LLM unavailable.");
+                return Refusal(runId, "LLM unavailable; safe refusal.");
+            }
+
+            ct.ThrowIfCancellationRequested();
+            var grounded = CheckGrounding(completion, result);
             return new AskResult
             {
-                Answer = refusal,
-                Citations = Array.Empty<RetrievedChunk>(),
-                Refused = true,
-                RefusalReason = "Corpus lacks information to answer the question.",
-                RunId = result.RetrievalTraceId
+                Answer = grounded.Answer, Citations = result.Chunks, Refused = grounded.Refused,
+                RefusalReason = grounded.RefusalReason, RunId = runId
             };
         }
-
-        var grounded = await AnswerWithGroundingAsync(question, result, ct);
-
-        if (allowPipelineRestart && selectedPipeline != _pipeline.Current)
-            return await AskAsyncCore(question, policyNumber, incidentDate, false, ct);
-
-        return new AskResult
-        {
-            Answer = grounded.Answer,
-            Citations = result.Chunks,
-            Refused = grounded.Refused,
-            RefusalReason = grounded.RefusalReason,
-            RunId = result.RetrievalTraceId
-        };
     }
 
-    private async Task<(string Answer, bool Refused, string? RefusalReason)> AnswerWithGroundingAsync(
-        string question, RetrievalResult result, CancellationToken ct)
+    private static AskResult Refusal(string runId, string reason) => new()
+    {
+        Answer = "Not enough information in the policy corpus to determine this.",
+        Citations = Array.Empty<RetrievedChunk>(), Refused = true, RefusalReason = reason, RunId = runId
+    };
+
+    private Task<LLMResult> GenerateAsync(string question, RetrievalResult result, CancellationToken ct)
     {
         var context = string.Join("\n\n---\n\n",
             result.Chunks.WithIndex().Select(c => $"[{c.Index + 1}] ({c.Item.Section}/{c.Item.Clause}, page {c.Item.Page})\n{c.Item.Text}"));
@@ -141,24 +136,12 @@ public sealed class AskService
 
         var prompt = $"Question: {question}\n\nPolicy excerpts:\n{context}";
 
-        LLMResult completion;
-        try
-        {
-            completion = await _llm.CompleteAsync(system, prompt, null, ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "LLM unavailable; refusing rather than guessing.");
-            return ("Not enough information in the policy corpus to determine this.", true, "LLM unavailable; safe refusal.");
-        }
+        return _llm.CompleteGroundedAsync(system, prompt, ct);
+    }
 
-        await _usage.RecordAsync(new UsageRecord(
-            "ask", completion.Provider, completion.Model,
-            completion.InputTokens ?? 0, completion.OutputTokens ?? 0,
-            (completion.InputTokens ?? 0) + (completion.OutputTokens ?? 0),
-            EstimatedLocalCost(completion), DateTime.UtcNow,
-            RunId: result.RetrievalTraceId), ct);
-
+    private static (string Answer, bool Refused, string? RefusalReason) CheckGrounding(
+        LLMResult completion, RetrievalResult result)
+    {
         var answer = completion.Text.Trim();
 
         var refuses = answer.Contains("Not enough information in the policy corpus", StringComparison.OrdinalIgnoreCase);
@@ -187,9 +170,6 @@ public sealed class AskService
 
         return (answer, false, null);
     }
-
-    private static decimal EstimatedLocalCost(LLMResult result) =>
-        result.Provider.Equals("ollama", StringComparison.OrdinalIgnoreCase) ? 0m : 0m;
 }
 
 internal static class EnumerableExtensions

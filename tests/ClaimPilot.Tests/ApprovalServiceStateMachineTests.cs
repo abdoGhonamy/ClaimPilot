@@ -14,10 +14,11 @@ public class ApprovalServiceStateMachineTests
     private readonly FakeApprovalRepository _repository = new();
     private readonly FakeAuditService _audit = new();
     private readonly ApprovalService _service;
+    private readonly Rev2.Decisions.DraftRepository _claims = new();
 
     public ApprovalServiceStateMachineTests()
     {
-        _service = new ApprovalService(_repository, _audit, new FakeClaimRepository(), NullLogger<ApprovalService>.Instance);
+        _service = new ApprovalService(_repository, _audit, _claims, NullLogger<ApprovalService>.Instance);
     }
 
     private ApprovalItem NewPendingItem(Guid? id = null, ApprovalStatus status = ApprovalStatus.Pending)
@@ -30,6 +31,13 @@ public class ApprovalServiceStateMachineTests
             Status = status,
             Priority = Priority.Normal,
             Title = "Decision required — CLAIM-2023-001"
+        };
+        item.Summary = """{"decision":"Approve","proposed_amount":5000}""";
+        _claims.Draft = new Decision
+        {
+            Id = Guid.NewGuid(), DecisionType = DecisionType.Approve, ApprovedAmount = 5000,
+            AdjudicationRunId = item.RunId!.Value,
+            AdjudicationRun = new AdjudicationRun { Id = item.RunId.Value, ClaimId = item.ClaimId, Claim = null! }
         };
         _repository.AddSeed(item);
         return item;
@@ -83,14 +91,14 @@ public class ApprovalServiceStateMachineTests
     }
 
     [Fact]
-    public async Task Edit_ReturnsToPending_ForReReview()
+    public async Task Edit_RequiresReReview()
     {
         var item = NewPendingItem();
 
         var result = await _service.EditAsync(item.Id,
-            new EditRequest("supervisor", "adjust amount", "{\"amount\":4000}", 4000m), CancellationToken.None);
+            new EditRequest("supervisor", "adjust amount", """{"decision":"Approve","proposed_amount":4000}""", 4000m), CancellationToken.None);
 
-        result.NewStatus.Should().Be(ApprovalStatus.Pending);
+        result.NewStatus.Should().Be(ApprovalStatus.Edited);
         item.Status.Should().Be(ApprovalStatus.Edited);
         item.History.Should().ContainSingle(h => h.Action == ApprovalAction.Edited && h.EditDiff != null);
     }
@@ -146,5 +154,119 @@ public class ApprovalServiceStateMachineTests
         var act = async () => await _service.ApproveAsync(Guid.NewGuid(), new ApproveRequest("supervisor", null), CancellationToken.None);
 
         await act.Should().ThrowAsync<InvalidStateTransitionException>();
+    }
+
+    [Fact]
+    public async Task IncompleteRequiresExplicitEditAndReReviewBeforeIssuingEditedLetter()
+    {
+        var item = NewPendingItem();
+        item.Summary = """{"decision":"InsufficientInformation","proposed_amount":null}""";
+        _claims.Draft.DecisionType = DecisionType.InsufficientInformation;
+        _claims.Draft.ApprovedAmount = null;
+        Task Approve() => _service.ApproveAsync(item.Id, new ApproveRequest("director", null), default);
+        Task Review() => _service.ReReviewAsync(item.Id, new ReReviewRequest("director", "verified"), default);
+        await Assert.ThrowsAsync<InvalidStateTransitionException>(Approve);
+        await Assert.ThrowsAsync<InvalidStateTransitionException>(Review);
+        Assert.Empty(item.History);
+        Assert.Empty(_claims.Letters);
+        Assert.False(_claims.Draft.IsFinal);
+        const string json = """{"decision":"Approve","proposed_amount":4200}""";
+        await _service.EditAsync(item.Id, new EditRequest("director", "verified", json, 4200), default);
+        await Assert.ThrowsAsync<InvalidStateTransitionException>(Approve);
+        await Review();
+        await Approve();
+        Assert.Equal(json, item.Summary);
+        Assert.Equal(json, _claims.Draft.Rationale);
+        Assert.Equal(4200m, _claims.Draft.ApprovedAmount);
+        Assert.Equal(DecisionType.Approve, _claims.Draft.DecisionType);
+        Assert.True(_claims.Draft.IsFinal);
+        Assert.Equal(3, item.History.Count);
+        Assert.Contains("4200", item.History.Last().NewState);
+        Assert.Contains("$4,200.00", Assert.Single(_claims.Letters).LetterText);
+    }
+
+    [Theory]
+    [InlineData("invalid")]
+    [InlineData("""{"decision":"Unknown","proposed_amount":50}""")]
+    [InlineData("""{"decision":"Approve","proposed_amount":-1}""")]
+    [InlineData("""{"decision":"Reject","proposed_amount":50}""")]
+    [InlineData("""{"decision":"Approve","proposed_amount":51}""")]
+    [InlineData("""{"decision":"Approve","proposed_amount":1,"proposed_amount":50}""")]
+    public async Task InvalidEditsAreSideEffectFree(string json)
+    {
+        var item = NewPendingItem();
+        await Assert.ThrowsAsync<InvalidStateTransitionException>(() =>
+            _service.EditAsync(item.Id, new EditRequest("adjuster", "verify", json, 50), default));
+        Assert.Equal(ApprovalStatus.Pending, item.Status);
+        Assert.Empty(item.History);
+        Assert.Equal(5000, _claims.Draft.ApprovedAmount);
+    }
+
+    [Fact]
+    public async Task EscalatedIncompleteDraft_CanBeEditedReReviewedAndApprovedWithoutDeadlock()
+    {
+        var item = NewPendingItem();
+        item.Summary = """{"decision":"InsufficientInformation","proposed_amount":null}""";
+        _claims.Draft.DecisionType = DecisionType.InsufficientInformation;
+        _claims.Draft.ApprovedAmount = null;
+
+        var escalated = await _service.EscalateAsync(item.Id,
+            new EscalateRequest("adjuster", new[] { "Adjuster" }, "needs supervisor"), default);
+        Assert.Equal(ApprovalStatus.Escalated, escalated.NewStatus);
+        Assert.Equal(AssigneeRole.Supervisor, item.AssignedTo);
+
+        // Neither direct approval nor re-review shortcut can unlock an incomplete escalated draft.
+        await Assert.ThrowsAsync<InvalidStateTransitionException>(() =>
+            _service.ApproveAsync(item.Id, new ApproveRequest("supervisor", null), default));
+        await Assert.ThrowsAsync<InvalidStateTransitionException>(() =>
+            _service.ReReviewAsync(item.Id, new ReReviewRequest("supervisor", "shortcut"), default));
+
+        const string json = """{"decision":"Approve","proposed_amount":4200}""";
+        var edited = await _service.EditAsync(item.Id,
+            new EditRequest("supervisor", "verified terms", json, 4200m), default);
+        Assert.Equal(ApprovalStatus.Edited, edited.NewStatus);
+
+        var returned = await _service.ReReviewAsync(item.Id,
+            new ReReviewRequest("supervisor", "ready for final approval"), default);
+        Assert.Equal(ApprovalStatus.Pending, returned.NewStatus);
+
+        var approved = await _service.ApproveAsync(item.Id,
+            new ApproveRequest("supervisor", "approved after review"), default);
+        Assert.Equal(ApprovalStatus.Approved, approved.NewStatus);
+        Assert.True(_claims.Draft.IsFinal);
+        Assert.Equal(4200m, _claims.Draft.ApprovedAmount);
+        Assert.Contains("$4,200.00", Assert.Single(_claims.Letters).LetterText);
+    }
+
+    [Fact]
+    public async Task EscalatedIncompleteDraft_CanBeRejectedDirectlyWithComment()
+    {
+        var item = NewPendingItem();
+        item.Summary = """{"decision":"InsufficientInformation","proposed_amount":null}""";
+        _claims.Draft.DecisionType = DecisionType.InsufficientInformation;
+        _claims.Draft.ApprovedAmount = null;
+
+        await _service.EscalateAsync(item.Id,
+            new EscalateRequest("adjuster", new[] { "Adjuster" }, "needs supervisor"), default);
+
+        var rejected = await _service.RejectAsync(item.Id,
+            new RejectRequest("supervisor", "not covered"), default);
+        Assert.Equal(ApprovalStatus.Rejected, rejected.NewStatus);
+        Assert.Empty(_claims.Letters);
+    }
+
+    [Fact]
+    public async Task FinalizedRejectDecision_LetterStatesNoPayoutWithoutApprovedAmountWording()
+    {
+        var item = NewPendingItem();
+        const string json = """{"decision":"Reject","proposed_amount":0}""";
+        await _service.EditAsync(item.Id, new EditRequest("supervisor", "excluded peril", json, 0m), default);
+        await _service.ReReviewAsync(item.Id, new ReReviewRequest("supervisor", "verified"), default);
+        await _service.ApproveAsync(item.Id, new ApproveRequest("supervisor", "confirmed denial"), default);
+
+        var letter = Assert.Single(_claims.Letters).LetterText;
+        Assert.Contains("denied your claim", letter);
+        Assert.Contains("No payout is approved.", letter);
+        Assert.DoesNotContain("approved amount", letter, StringComparison.OrdinalIgnoreCase);
     }
 }

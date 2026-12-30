@@ -8,6 +8,7 @@ using ClaimPilot.Application.Interfaces.Repositories;
 using ClaimPilot.Application.Interfaces;
 using ClaimPilot.Application.Interfaces.Retrieval;
 using ClaimPilot.Domain.Entities;
+using ClaimPilot.Domain.Services;
 using ClaimPilot.Domain.Exceptions;
 using ClaimPilot.Domain.ValueObjects;
 using ClaimPilot.Infrastructure.Data;
@@ -16,17 +17,17 @@ namespace ClaimPilot.Infrastructure.Services;
 
 /// <summary>
 /// Hybrid retrieval: dense vectors (pgvector cosine distance, HNSW-backed) fused
-/// with keyword (ILIKE full-text) retrieval using Reciprocal Rank Fusion.
+/// with keyword (ILIKE) retrieval using Reciprocal Rank Fusion.
 /// Version filtering is applied BEFORE any retrieval — cross-version leakage is
 /// impossible because every query is scoped to one pinned PolicyVersionId.
 /// </summary>
 public sealed class RetrievalService : IRetrievalService
 {
     private readonly AppDbContext _db;
-    private readonly IEmbeddingProviderResolver _embeddingProviders;
+    private readonly QueryEmbeddingSelector _selector;
     private readonly IAiPipelineContext _pipeline;
     private readonly IPolicyRepository _policies;
-    private readonly IUsageTracker _usage;
+    private readonly TimeProvider _clock;
     private readonly ILogger<RetrievalService> _logger;
 
     private const string ChunkColumns =
@@ -38,76 +39,27 @@ public sealed class RetrievalService : IRetrievalService
         IAiPipelineContext pipeline,
         IPolicyRepository policies,
         IUsageTracker usage,
-        ILogger<RetrievalService> logger)
+        ILogger<RetrievalService> logger, TimeProvider? clock = null)
     {
         _db = db;
-        _embeddingProviders = embeddingProviders;
+        _logger = logger;
+        _selector = new QueryEmbeddingSelector(embeddingProviders, pipeline, logger);
         _pipeline = pipeline;
         _policies = policies;
-        _usage = usage;
-        _logger = logger;
+        _clock = clock ?? TimeProvider.System;
     }
 
     public async Task<RetrievalResult> RetrieveAsync(RetrievalQuery query, CancellationToken ct)
     {
+        using var scope = _pipeline.RunId is null ? _pipeline.BeginRun() : null;
         var version = await _db.PolicyVersions
             .Include(v => v.Policy)
             .AsNoTracking()
             .FirstOrDefaultAsync(v => v.Id == query.PolicyVersionId && v.PolicyId == query.PolicyId, ct)
             ?? throw new DomainException($"Policy version {query.PolicyVersionId} not found for policy {query.PolicyId}.");
 
-        IReadOnlyList<PolicyChunk> dense = Array.Empty<PolicyChunk>();
-        var denseFailed = false;
-        try
-        {
-            if (_pipeline.Current == AiPipeline.Gemini && !await HasEmbeddingIndexAsync("gemini", ct))
-            {
-                _logger.LogWarning("Gemini embedding index is unavailable; switching whole request to Ollama.");
-                _pipeline.Select(AiPipeline.Ollama, "Gemini embedding index unavailable");
-            }
-            var provider = _embeddingProviders.Get(_pipeline.Current);
-            var vector = await provider.EmbedAsync(query.Question, ct);
-            await _usage.RecordAsync(new UsageRecord("retrieval", vector.Provider, vector.Model,
-                vector.InputTokens ?? 0, 0, vector.InputTokens ?? 0, 0m, DateTime.UtcNow), ct);
-            dense = await DenseRetrieveAsync(query, version, vector.Vector, provider.ProviderName, provider.ModelName, ct);
-        }
-        catch (Exception ex)
-        {
-            if (_pipeline.Current == AiPipeline.Gemini)
-            {
-                _logger.LogWarning(ex, "Gemini embedding retrieval unavailable; switching whole request to Ollama.");
-                _pipeline.Select(AiPipeline.Ollama, ex.GetType().Name);
-                try
-                {
-                    var provider = _embeddingProviders.Get(AiPipeline.Ollama);
-                    var vector = await provider.EmbedAsync(query.Question, ct);
-                    dense = await DenseRetrieveAsync(query, version, vector.Vector, provider.ProviderName, provider.ModelName, ct);
-                }
-                catch (Exception fallback)
-                {
-                    denseFailed = true;
-                    _logger.LogWarning(fallback, "Ollama embedding retrieval also unavailable; using keyword-only.");
-                }
-            }
-            else
-            {
-                denseFailed = true;
-                _logger.LogWarning(ex, "Ollama embedding retrieval unavailable; falling back to keyword-only.");
-            }
-        }
-
+        var dense = await TryDenseAsync(query, version, ct);
         var keyword = await KeywordRetrieveAsync(query, version, ct);
-        if (denseFailed && keyword.Count == 0)
-        {
-            return new RetrievalResult
-            {
-                Chunks = Array.Empty<RetrievedChunk>(),
-                Sufficient = false,
-                InsufficiencyReason = "No policy chunks matched the question.",
-                RetrievalTraceId = Guid.NewGuid().ToString()
-            };
-        }
-
         var fused = Fuse(dense, keyword).Take(query.TopK).ToList();
 
         var chunks = fused.Select(r => new RetrievedChunk
@@ -142,29 +94,46 @@ public sealed class RetrievalService : IRetrievalService
             Chunks = chunks,
             Sufficient = chunks.Count > 0,
             InsufficiencyReason = chunks.Count == 0 ? "No policy chunks matched the question." : null,
-            RetrievalTraceId = Guid.NewGuid().ToString()
+            RetrievalTraceId = _pipeline.RunId ?? Guid.NewGuid().ToString()
         };
     }
 
-    private Task<bool> HasEmbeddingIndexAsync(string provider, CancellationToken ct) =>
-        _db.PolicyChunkEmbeddings.AsNoTracking().AnyAsync(x => x.Provider == provider, ct);
+    private async Task<IReadOnlyList<PolicyChunk>> TryDenseAsync(
+        RetrievalQuery query, PolicyVersion version, CancellationToken ct)
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                var vector = await _selector.SelectAsync(version.Id, query.Question, HasEmbeddingIndexAsync, ct);
+                if (vector is null) break;
+                return await DenseRetrieveAsync(query, version, vector.Vector, vector.Provider, vector.Model, ct);
+            }
+            catch (NpgsqlException ex) when (_db.Database.CurrentTransaction is null)
+            {
+                // A failed SQL statement invalidates an explicit PostgreSQL transaction.
+                // Only retry standalone reads, always with a fresh matching query vector.
+                ct.ThrowIfCancellationRequested();
+                _logger.LogWarning(ex, "Dense lookup failed for {Version} on {Pipeline}", version.Id, _pipeline.Current);
+                if (_pipeline.Current != AiPipeline.Gemini || attempt != 0) break;
+                _pipeline.Select(AiPipeline.Ollama, ex.GetType().Name);
+            }
+        }
+        return Array.Empty<PolicyChunk>();
+    }
+
+    private Task<bool> HasEmbeddingIndexAsync(Guid versionId, string provider, string model, CancellationToken ct) =>
+        _db.PolicyChunkEmbeddings.AsNoTracking().AnyAsync(x =>
+            x.PolicyChunk.PolicyVersionId == versionId && x.Provider == provider && x.Model == model, ct);
 
     public async Task<AskResult> AskAsync(string question, string policyNumber, DateTime? incidentDate, CancellationToken ct)
     {
         var policy = await _policies.GetByPolicyNumberAsync(policyNumber, ct)
             ?? throw new DomainException($"Policy '{policyNumber}' not found.");
 
-        PolicyVersion selected;
-        if (incidentDate.HasValue)
-        {
-            selected = await _policies.GetApplicableVersionAsync(policy.Id, incidentDate.Value, ct)
-                ?? throw new PolicyVersionNotFoundException(policyNumber, incidentDate.Value);
-        }
-        else
-        {
-            var versions = await _policies.GetVersionsAsync(policy.Id, ct);
-            selected = versions.OrderByDescending(v => v.EffectiveDate).First();
-        }
+        var reference = ApplicableVersionRule.ReferenceDate(incidentDate, _clock);
+        var selected = await _policies.GetApplicableVersionAsync(policy.Id, reference, ct)
+            ?? throw new PolicyVersionNotFoundException(policyNumber, reference);
 
         var result = await RetrieveAsync(new RetrievalQuery
         {
@@ -266,7 +235,7 @@ public sealed class RetrievalService : IRetrievalService
         };
         return question
             .Split(' ', ',', ';', '.', '?', '!', '-', '_')
-            .Select(w => w.Trim().TrimEnd('s'))
+            .Select(w => w.Trim().ToLowerInvariant().TrimEnd('s'))
             .Where(w => w.Length > 3 && !noise.Contains(w))
             .Distinct()
             .Take(6)

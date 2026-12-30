@@ -12,6 +12,8 @@ public sealed class UsageEventForwarder : IHostedService, IDisposable
 {
     private readonly IEnumerable<Application.Interfaces.AI.ILLMProvider> _llmProviders;
     private readonly IEnumerable<Application.Interfaces.AI.IEmbeddingProvider> _embeddingProviders;
+    private readonly Application.Interfaces.AI.IAiPipelineContext? _pipeline;
+    private int _started;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<UsageEventForwarder> _logger;
 
@@ -19,8 +21,9 @@ public sealed class UsageEventForwarder : IHostedService, IDisposable
         IEnumerable<Application.Interfaces.AI.ILLMProvider> llmProviders,
         IEnumerable<Application.Interfaces.AI.IEmbeddingProvider> embeddingProviders,
         IServiceScopeFactory scopeFactory,
-        ILogger<UsageEventForwarder> logger)
+        ILogger<UsageEventForwarder> logger, Application.Interfaces.AI.IAiPipelineContext? pipeline = null)
     {
+        _pipeline = pipeline;
         _llmProviders = llmProviders;
         _embeddingProviders = embeddingProviders;
         _scopeFactory = scopeFactory;
@@ -29,6 +32,7 @@ public sealed class UsageEventForwarder : IHostedService, IDisposable
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        if (Interlocked.Exchange(ref _started, 1) == 1) return Task.CompletedTask;
         foreach (var provider in _llmProviders)
             provider.UsageRecorded += OnUsage;
         foreach (var provider in _embeddingProviders)
@@ -38,11 +42,17 @@ public sealed class UsageEventForwarder : IHostedService, IDisposable
 
     public Task StopAsync(CancellationToken cancellationToken)
     {
+        Dispose();
+        return Task.CompletedTask;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _started, 0) == 0) return;
         foreach (var provider in _llmProviders)
             provider.UsageRecorded -= OnUsage;
         foreach (var provider in _embeddingProviders)
             provider.UsageRecorded -= OnUsage;
-        return Task.CompletedTask;
     }
 
     private async Task OnUsage(Application.Interfaces.AI.UsageRecord record, CancellationToken ct)
@@ -53,13 +63,12 @@ public sealed class UsageEventForwarder : IHostedService, IDisposable
             var writer = scope.ServiceProvider.GetRequiredService<Application.Interfaces.Repositories.IUsageRepository>();
             await writer.AddAsync(new Application.Interfaces.Repositories.UsageRecordEntry(
                 record.Scope, record.Provider, record.Model, record.InputTokens, record.OutputTokens,
-                record.TotalTokens, record.EstimatedCostUsd, record.TimestampUtc, record.RunId, record.CorrelationId), ct);
+                record.TotalTokens, record.EstimatedCostUsd, record.TimestampUtc,
+                record.RunId ?? _pipeline?.RunId, record.CorrelationId ?? _pipeline?.CorrelationId), ct);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to persist usage record.");
         }
     }
-
-    public void Dispose() { }
 }

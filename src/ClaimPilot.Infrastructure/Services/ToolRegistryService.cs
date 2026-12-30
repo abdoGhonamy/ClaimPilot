@@ -126,7 +126,14 @@ public sealed class ToolRegistryService : IToolRegistry
 
         var policy = await _policies.GetByPolicyNumberAsync(policyNumber, ct)
             ?? throw new DomainException($"Policy '{policyNumber}' not found.");
-        var version = await _policies.GetApplicableVersionAsync(policy.Id, incidentDate, ct)
+        // Agent inputs may contain only the calendar date. The supervisor already
+        // resolved the exact incident time and pinned the wording for this run.
+        var pinned = await _db.AdjudicationRuns.AsNoTracking().Where(r => r.Id == runId)
+            .Select(r => r.PolicyVersionId).SingleOrDefaultAsync(ct);
+        var version = (pinned.HasValue
+            ? await _db.PolicyVersions.AsNoTracking().SingleOrDefaultAsync(
+                v => v.Id == pinned.Value && v.PolicyId == policy.Id, ct)
+            : await _policies.GetApplicableVersionAsync(policy.Id, incidentDate, ct))
             ?? throw new PolicyVersionNotFoundException(policyNumber, incidentDate);
 
         var coverage = await _policies.GetCoverageItemsAsync(version.Id, ct);
@@ -228,13 +235,14 @@ public sealed class ToolRegistryService : IToolRegistry
         if (string.IsNullOrWhiteSpace(decisionJson))
             throw new DomainException("draft_adjudication requires decision_json.");
 
+        var draft = ReviewDraft.Parse(decisionJson, allowIncomplete: true);
         // The gated write: we persist only a numbered draft, never a final decision.
         var decision = new Decision
         {
             AdjudicationRunId = run.Id,
             AdjudicationRun = run,
-            DecisionType = ExtractType(decisionJson),
-            ApprovedAmount = ExtractAmount(decisionJson),
+            DecisionType = draft.Type,
+            ApprovedAmount = draft.Amount,
             Rationale = decisionJson,
             IsFinal = false
         };
@@ -293,33 +301,6 @@ public sealed class ToolRegistryService : IToolRegistry
         }, ct);
 
         return JsonSerializer.Serialize(new { recorded = true, anomaly_id = db.Id });
-    }
-
-    private static decimal? ExtractAmount(string decisionJson)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(decisionJson);
-            if (doc.RootElement.TryGetProperty("proposed_amount", out var a) && a.ValueKind == JsonValueKind.Number)
-                return a.GetDecimal();
-        }
-        catch (JsonException) { }
-        return null;
-    }
-
-    private static DecisionType ExtractType(string decisionJson)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(decisionJson);
-            if (doc.RootElement.TryGetProperty("decision", out var d))
-            {
-                if (d.GetString() == "Reject") return DecisionType.Reject;
-                if (d.GetString() == "InsufficientInformation") return DecisionType.InsufficientInformation;
-            }
-        }
-        catch (JsonException) { }
-        return DecisionType.Approve;
     }
 
     private static string Get(IReadOnlyDictionary<string, string> parameters, string key)
