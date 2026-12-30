@@ -3,17 +3,25 @@ using ClaimPilot.Domain.Enums;
 
 namespace ClaimPilot.Domain.Services;
 
-/// <summary>
-/// Deterministic selection of the policy version applicable on the incident
-/// date. A claim is always priced against the version in force on the day of
-/// the incident — never the newest version. Retired versions are ineligible;
-/// superseded versions remain eligible (they governed their effective window).
-/// </summary>
 public static class ApplicableVersionRule
 {
-    public static PolicyVersion? Select(IEnumerable<PolicyVersion> versions, DateTime incidentDate)
-        => versions
-            .Where(v => v.EffectiveDate <= incidentDate && v.Status != PolicyVersionStatus.Retired)
-            .OrderByDescending(v => v.EffectiveDate)
+    // Policy dates supplied without an offset represent UTC civil dates.
+    public static DateTime ReferenceDate(DateTime? incidentDate, TimeProvider? clock = null)
+        => incidentDate is { } date ? Utc(date) : (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+
+    private static DateTime Utc(DateTime value) => value.Kind == DateTimeKind.Local
+        ? value.ToUniversalTime()
+        : DateTime.SpecifyKind(value, DateTimeKind.Utc);
+
+    public static PolicyVersion? Select(IEnumerable<PolicyVersion> versions, DateTime? incidentDate,
+        TimeProvider? clock = null)
+    {
+        var reference = ReferenceDate(incidentDate, clock);
+        return versions
+            .Where(v => v.Status is PolicyVersionStatus.Active or PolicyVersionStatus.Superseded)
+            .Where(v => Utc(v.EffectiveDate) <= reference)
+            .OrderByDescending(v => Utc(v.EffectiveDate))
+            .ThenByDescending(v => v.Version)
             .FirstOrDefault();
+    }
 }

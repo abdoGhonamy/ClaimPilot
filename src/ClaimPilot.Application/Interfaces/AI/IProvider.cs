@@ -45,6 +45,10 @@ public interface IAiPipelineContext
     AiPipeline Current { get; }
     void Select(AiPipeline pipeline, string? reason = null);
     string? FallbackReason { get; }
+    bool IsDeterministic => false;
+    string? RunId => null;
+    string? CorrelationId => null;
+    IDisposable? BeginRun(string? runId = null, string? correlationId = null) => null;
 }
 
 public interface IEmbeddingProviderResolver
@@ -68,6 +72,11 @@ public interface ILLMProvider
         string userContent,
         IReadOnlyList<ChatMessage>? history,
         CancellationToken ct);
+
+    // A grounded prompt belongs to one retrieval pipeline. Only the caller can
+    // obtain replacement evidence, so composite providers must not retry it locally.
+    Task<LLMResult> CompleteGroundedAsync(string systemPrompt, string userContent, CancellationToken ct)
+        => CompleteAsync(systemPrompt, userContent, null, ct);
 
     IAsyncEnumerable<LLMResult> StreamCompleteAsync(
         string systemPrompt,
