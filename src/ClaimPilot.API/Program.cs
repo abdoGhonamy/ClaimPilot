@@ -10,6 +10,7 @@ using ClaimPilot.API.Auth;
 using ClaimPilot.API.Middleware;
 using ClaimPilot.Application;
 using ClaimPilot.Application.Interfaces.Documents;
+using ClaimPilot.Application.Interfaces.AI;
 using ClaimPilot.Infrastructure;
 using System.Text.Json.Serialization;
 
@@ -137,6 +138,9 @@ using (var scope = app.Services.CreateScope())
     var seeder = scope.ServiceProvider.GetRequiredService<SeedData>();
     await seeder.SeedAsync(CancellationToken.None);
 
+    // Seeding can call embedding providers before the host starts its workers.
+    await scope.ServiceProvider.GetRequiredService<UsageEventForwarder>().StartAsync(CancellationToken.None);
+    using var seedRun = scope.ServiceProvider.GetRequiredService<IAiPipelineContext>().BeginRun();
     var demoData = scope.ServiceProvider.GetRequiredService<DemoDataSeeder>();
     await demoData.SeedAsync(CancellationToken.None);
 }

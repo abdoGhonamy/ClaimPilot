@@ -6,8 +6,8 @@ using ClaimPilot.Application.Interfaces.AI;
 
 namespace ClaimPilot.Infrastructure.Services;
 
-/// <summary>Selects Gemini first. Any technical Gemini failure before output moves the
-/// complete request context to the local Ollama pipeline.</summary>
+/// <summary>Honor the active pipeline. Only ungrounded prompts can be
+/// replayed directly on Ollama before any output has been emitted.</summary>
 public sealed class FallbackLLMProvider : ILLMProvider
 {
     private readonly OllamaLLMProvider _ollama;
@@ -26,16 +26,23 @@ public sealed class FallbackLLMProvider : ILLMProvider
     }
 
     public string ProviderName => "gemini-with-ollama-fallback";
-    public string ModelName => _gemini.ModelName;
+    public string ModelName => Selected.ModelName;
+    private ILLMProvider Selected => _pipeline.Current == AiPipeline.Ollama ? _ollama : _gemini;
+
+    public Task<LLMResult> CompleteGroundedAsync(string systemPrompt, string userContent, CancellationToken ct)
+        => Selected.CompleteAsync(systemPrompt, userContent, null, ct);
+
     public event UsageRecordedHandler? UsageRecorded;
 
     public async Task<LLMResult> CompleteAsync(
         string systemPrompt, string userContent, IReadOnlyList<ChatMessage>? history, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        if (_pipeline.Current == AiPipeline.Ollama)
+            return await _ollama.CompleteAsync(systemPrompt, userContent, history, ct);
+
         try
         {
-            if (_pipeline.Current != AiPipeline.Ollama)
-                _pipeline.Select(AiPipeline.Gemini);
             return await _gemini.CompleteAsync(systemPrompt, userContent, history, ct);
         }
         catch (Exception ex) when (CanFailOver(ex, ct))
@@ -50,9 +57,15 @@ public sealed class FallbackLLMProvider : ILLMProvider
         string systemPrompt, string userContent, IReadOnlyList<ChatMessage>? history,
         [EnumeratorCancellation] CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        if (_pipeline.Current == AiPipeline.Ollama)
+        {
+            await foreach (var part in _ollama.StreamCompleteAsync(systemPrompt, userContent, history, ct))
+                yield return part;
+            yield break;
+        }
+
         var emitted = false;
-        var useGemini = false;
-        _pipeline.Select(AiPipeline.Gemini);
         await using var enumerator = _gemini.StreamCompleteAsync(systemPrompt, userContent, history, ct)
             .GetAsyncEnumerator(ct);
 
@@ -62,14 +75,13 @@ public sealed class FallbackLLMProvider : ILLMProvider
             try
             {
                 if (!await enumerator.MoveNextAsync())
-                    break;
+                    yield break;
                 result = enumerator.Current;
             }
             catch (Exception ex) when (!emitted && CanFailOver(ex, ct))
             {
                 _logger.LogWarning(ex, "Gemini stream failed before output; using local Ollama pipeline.");
                 _pipeline.Select(AiPipeline.Ollama, ex.GetType().Name);
-                useGemini = true;
                 break;
             }
 
@@ -77,13 +89,13 @@ public sealed class FallbackLLMProvider : ILLMProvider
             yield return result;
         }
 
-        if (!useGemini) yield break;
         await foreach (var result in _ollama.StreamCompleteAsync(systemPrompt, userContent, history, ct))
             yield return result;
     }
 
-    private bool CanFailOver(Exception exception, CancellationToken ct)
-        => !ct.IsCancellationRequested && exception is not OperationCanceledException;
+    private static bool CanFailOver(Exception exception, CancellationToken ct)
+        => !ct.IsCancellationRequested && exception is HttpRequestException or IOException
+            or InvalidOperationException or System.Text.Json.JsonException or OperationCanceledException;
 
     private Task ForwardUsageAsync(UsageRecord record, CancellationToken ct)
         => UsageRecorded?.Invoke(record, ct) ?? Task.CompletedTask;

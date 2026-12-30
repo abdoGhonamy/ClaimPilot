@@ -19,10 +19,7 @@ public sealed class GeminiOptions
     public TimeSpan Timeout { get; set; } = TimeSpan.FromMinutes(2);
 }
 
-/// <summary>
-/// Gemini REST chat provider. It deliberately has no embedding implementation: existing
-/// pgvector embeddings remain compatible when chat traffic fails over from Ollama.
-/// </summary>
+/// <summary>Gemini REST completions and SSE streams.</summary>
 public sealed class GeminiLLMProvider : ILLMProvider
 {
     private readonly HttpClient _http;
@@ -44,15 +41,18 @@ public sealed class GeminiLLMProvider : ILLMProvider
     public async Task<LLMResult> CompleteAsync(
         string systemPrompt, string userContent, IReadOnlyList<ChatMessage>? history, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         EnsureConfigured();
         using var request = CreateRequest($"v1beta/models/{ModelName}:generateContent", systemPrompt, userContent, history);
+        await using var usage = new ProviderCallUsage(UsageRecorded, "llm", ProviderName, ModelName);
         using var response = await _http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
 
         using var body = await response.Content.ReadFromJsonAsync<JsonDocument>(cancellationToken: ct)
             ?? throw new InvalidOperationException("Gemini returned an empty response.");
         var (text, inputTokens, outputTokens) = ParseResponse(body.RootElement);
-        await RaiseUsageAsync(inputTokens, outputTokens, ct);
+        CaptureUsage(body.RootElement, usage, inputTokens, outputTokens);
+        if (string.IsNullOrWhiteSpace(text)) throw new InvalidOperationException("Gemini returned no text.");
         return new LLMResult(text, inputTokens, outputTokens, ModelName, ProviderName);
     }
 
@@ -60,32 +60,31 @@ public sealed class GeminiLLMProvider : ILLMProvider
         string systemPrompt, string userContent, IReadOnlyList<ChatMessage>? history,
         [EnumeratorCancellation] CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         EnsureConfigured();
         using var request = CreateRequest($"v1beta/models/{ModelName}:streamGenerateContent?alt=sse", systemPrompt, userContent, history);
+        await using var usage = new ProviderCallUsage(UsageRecorded, "llm", ProviderName, ModelName);
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
 
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         using var reader = new StreamReader(stream);
-        var inputTokens = 0;
-        var outputTokens = 0;
-        var accumulated = new StringBuilder();
+        var emitted = false;
 
         while (await reader.ReadLineAsync(ct) is { } line)
         {
             if (!line.StartsWith("data: ", StringComparison.Ordinal)) continue;
             using var document = JsonDocument.Parse(line[6..]);
             var (text, prompt, output) = ParseResponse(document.RootElement);
-            inputTokens = prompt ?? inputTokens;
-            outputTokens = output ?? outputTokens;
+            CaptureUsage(document.RootElement, usage, prompt, output);
             if (text.Length == 0) continue;
 
-            accumulated.Append(text);
+            emitted = true;
             yield return new LLMResult(text, null, null, ModelName, ProviderName);
         }
 
-        await RaiseUsageAsync(inputTokens, outputTokens, ct);
-        yield return new LLMResult(accumulated.ToString(), inputTokens, outputTokens, ModelName, ProviderName);
+        if (!emitted) throw new InvalidOperationException("Gemini returned an empty stream.");
+        yield return new LLMResult(string.Empty, usage.Input, usage.Output, ModelName, ProviderName);
     }
 
     private HttpRequestMessage CreateRequest(string path, string systemPrompt, string userContent, IReadOnlyList<ChatMessage>? history)
@@ -140,11 +139,11 @@ public sealed class GeminiLLMProvider : ILLMProvider
             throw new InvalidOperationException("Gemini fallback is not configured. Set Gemini__ApiKey.");
     }
 
-    private async Task RaiseUsageAsync(int? input, int? output, CancellationToken ct)
+    private static void CaptureUsage(JsonElement root, ProviderCallUsage usage, int? input, int? output)
     {
-        var handler = UsageRecorded;
-        if (handler is not null)
-            await handler(new UsageRecord("llm", ProviderName, ModelName, input ?? 0, output ?? 0,
-                (input ?? 0) + (output ?? 0), 0m, DateTime.UtcNow), ct);
+        usage.Input = input ?? usage.Input;
+        usage.Output = output ?? usage.Output;
+        if (root.TryGetProperty("usageMetadata", out var meta) && meta.TryGetProperty("totalTokenCount", out var total))
+            usage.Total = total.GetInt32();
     }
 }

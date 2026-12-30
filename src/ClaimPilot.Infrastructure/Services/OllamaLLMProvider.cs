@@ -1,6 +1,5 @@
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
-using System.Text;
 using System.Text.Json;
 
 using Microsoft.Extensions.Logging;
@@ -45,6 +44,7 @@ public sealed class OllamaLLMProvider : ILLMProvider
     public async Task<LLMResult> CompleteAsync(
         string systemPrompt, string userContent, IReadOnlyList<ChatMessage>? history, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var messages = BuildMessages(systemPrompt, userContent, history);
 
         var request = new
@@ -55,6 +55,7 @@ public sealed class OllamaLLMProvider : ILLMProvider
             options = new { num_predict = 2048, temperature = 0.1 }
         };
 
+        await using var usage = new ProviderCallUsage(UsageRecorded, "llm", ProviderName, ModelName);
         using var response = await _http.PostAsJsonAsync("/api/chat", request, ct);
         response.EnsureSuccessStatusCode();
 
@@ -68,7 +69,8 @@ public sealed class OllamaLLMProvider : ILLMProvider
         var promptTokens = body.TryGetProperty("prompt_eval_count", out var pec) ? pec.GetInt32() : (int?)null;
         var outputTokens = body.TryGetProperty("eval_count", out var ec) ? ec.GetInt32() : (int?)null;
 
-        RaiseUsage(promptTokens ?? 0, outputTokens ?? 0, ct);
+        usage.Input = promptTokens ?? 0;
+        usage.Output = outputTokens ?? 0;
 
         return new LLMResult(text, promptTokens, outputTokens, ModelName, ProviderName);
     }
@@ -77,6 +79,7 @@ public sealed class OllamaLLMProvider : ILLMProvider
         string systemPrompt, string userContent, IReadOnlyList<ChatMessage>? history,
         [EnumeratorCancellation] CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var messages = BuildMessages(systemPrompt, userContent, history);
         var request = new
         {
@@ -86,62 +89,28 @@ public sealed class OllamaLLMProvider : ILLMProvider
             options = new { temperature = 0.1 }
         };
 
-        using var response = await _http.PostAsJsonAsync("/api/chat", request, ct);
+        await using var usage = new ProviderCallUsage(UsageRecorded, "llm", ProviderName, ModelName);
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, "/api/chat")
+        {
+            Content = JsonContent.Create(request)
+        };
+        using var response = await _http.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
 
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         using var reader = new StreamReader(stream);
-
-        var outputTokens = 0;
-        var promptTokens = 0;
-        var buffer = new StringBuilder();
-
-        while (true)
+        while (await reader.ReadLineAsync(ct) is { } line)
         {
-            var line = await reader.ReadLineAsync(ct);
-            if (line is null) break;
             if (string.IsNullOrWhiteSpace(line)) continue;
-
-            var (parsed, fragment) = TryParseChunk(line, ref promptTokens, ref outputTokens);
-            if (!parsed)
-            {
-                _logger.LogWarning("Failed to parse a streaming chunk from Ollama.");
-                continue;
-            }
-
-            if (fragment.Length > 0)
-            {
-                buffer.Append(fragment);
-                yield return new LLMResult(fragment, null, null, ModelName, ProviderName);
-            }
-        }
-
-        RaiseUsage(promptTokens, outputTokens, ct);
-        yield return new LLMResult(buffer.ToString(), promptTokens, outputTokens, ModelName, ProviderName);
-    }
-
-    private static (bool Ok, string Fragment) TryParseChunk(string line, ref int promptTokens, ref int outputTokens)
-    {
-        try
-        {
             using var doc = JsonDocument.Parse(line);
             var root = doc.RootElement;
-
-            if (root.TryGetProperty("prompt_eval_count", out var pec)) promptTokens = pec.GetInt32();
-            if (root.TryGetProperty("eval_count", out var ec)) outputTokens = ec.GetInt32();
-
-            if (root.TryGetProperty("message", out var message) &&
-                message.TryGetProperty("content", out var content))
-            {
-                return (true, content.GetString() ?? string.Empty);
-            }
-
-            return (true, string.Empty);
+            if (root.TryGetProperty("prompt_eval_count", out var input)) usage.Input = input.GetInt32();
+            if (root.TryGetProperty("eval_count", out var output)) usage.Output = output.GetInt32();
+            if (root.TryGetProperty("message", out var message) && message.TryGetProperty("content", out var content)
+                && content.GetString() is { Length: > 0 } fragment)
+                yield return new LLMResult(fragment, null, null, ModelName, ProviderName);
         }
-        catch (JsonException)
-        {
-            return (false, string.Empty);
-        }
+        yield return new LLMResult(string.Empty, usage.Input, usage.Output, ModelName, ProviderName);
     }
 
     private List<object> BuildMessages(string systemPrompt, string userContent, IReadOnlyList<ChatMessage>? history)
@@ -157,16 +126,5 @@ public sealed class OllamaLLMProvider : ILLMProvider
         }
         messages.Add(new { role = "user", content = userContent });
         return messages;
-    }
-
-    private void RaiseUsage(int input, int output, CancellationToken ct)
-    {
-        var handler = UsageRecorded;
-        if (handler is null) return;
-
-        // Local Ollama usage has zero cost.
-        var record = new UsageRecord("llm", ProviderName, ModelName, input, output, input + output, 0m,
-            DateTime.UtcNow);
-        handler(record, ct).GetAwaiter().GetResult();
     }
 }
