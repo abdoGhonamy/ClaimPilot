@@ -135,7 +135,9 @@ using (var scope = app.Services.CreateScope())
     await db.Database.MigrateAsync();
 
     var seeder = scope.ServiceProvider.GetRequiredService<SeedData>();
-    await seeder.SeedAsync(CancellationToken.None);
+    var seedDemoUsers = app.Environment.IsDevelopment()
+        || builder.Configuration.GetValue<bool>("Demo:SeedUsers");
+    await seeder.SeedAsync(seedDemoUsers, CancellationToken.None);
 
     var demoData = scope.ServiceProvider.GetRequiredService<DemoDataSeeder>();
     await demoData.SeedAsync(CancellationToken.None);

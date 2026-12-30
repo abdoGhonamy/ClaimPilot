@@ -90,7 +90,7 @@ public sealed class ReviewController : ControllerBase
             new EditRequest(ReviewerId(), request.Comment, request.EditedDecisionJson, request.EditedAmount), ct));
 
     [HttpPost("{approvalItemId:guid}/re-review")]
-    [Authorize(Roles = "Adjuster,Supervisor,Director")]
+    [Authorize(Roles = "Supervisor,Director")]
     public async Task<ActionResult<ReviewActionResult>> ReReview(Guid approvalItemId, [FromBody] ReviewReReviewBody request, CancellationToken ct)
         => Ok(await _service.ReReviewAsync(approvalItemId, new ReReviewRequest(ReviewerId(), request.Comment), ct));
 
@@ -100,7 +100,7 @@ public sealed class ReviewController : ControllerBase
         => Ok(await _service.AssignAsync(approvalItemId, new AssignRequest(request.Assignee, ReviewerId(), request.Comment), ct));
 
     [HttpPost("{approvalItemId:guid}/escalate")]
-    [Authorize(Roles = "Adjuster,Supervisor,Director")]
+    [Authorize(Roles = "Adjuster,Supervisor")]
     public async Task<ActionResult<ReviewActionResult>> Escalate(Guid approvalItemId, [FromBody] ReviewEscalateBody request, CancellationToken ct)
         => Ok(await _service.EscalateAsync(approvalItemId,
             new EscalateRequest(ReviewerId(), ReviewerRoles(), request.Comment), ct));

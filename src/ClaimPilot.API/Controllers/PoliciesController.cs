@@ -86,7 +86,8 @@ public sealed class PoliciesController : ControllerBase
         var coverage = (request.CoverageItems ?? [])
             .Select(item => new CoverageItem
             {
-                PolicyVersion = policyVersion,
+                PolicyVersionId = policyVersion.Id,
+                PolicyVersion = null!,
                 Code = item.Code.Trim(),
                 Name = item.Name.Trim(),
                 Type = ParseCoverageType(item.Type),
@@ -99,7 +100,8 @@ public sealed class PoliciesController : ControllerBase
         var exclusions = (request.Exclusions ?? [])
             .Select(item => new Exclusion
             {
-                PolicyVersion = policyVersion,
+                PolicyVersionId = policyVersion.Id,
+                PolicyVersion = null!,
                 Code = item.Code.Trim(),
                 Name = item.Name.Trim(),
                 Description = item.Description.Trim()

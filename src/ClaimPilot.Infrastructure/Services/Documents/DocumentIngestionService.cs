@@ -23,6 +23,7 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
     private readonly IEmbeddingProviderResolver _embeddingProviders;
     private readonly IFileTextExtractor[] _extractors;
     private readonly IChunkingStrategy _chunking;
+    private readonly PolicyStructuredDataExtractor _structuredDataExtractor;
     private readonly ILogger<DocumentIngestionService> _logger;
 
     public DocumentIngestionService(
@@ -31,6 +32,7 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
         IEmbeddingProviderResolver embeddingProviders,
         IEnumerable<IFileTextExtractor> extractors,
         IChunkingStrategy chunking,
+        PolicyStructuredDataExtractor structuredDataExtractor,
         ILogger<DocumentIngestionService> logger)
     {
         _policies = policies;
@@ -38,12 +40,14 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
         _embeddingProviders = embeddingProviders;
         _extractors = extractors.ToArray();
         _chunking = chunking;
+        _structuredDataExtractor = structuredDataExtractor;
         _logger = logger;
     }
 
     public async Task<IngestionResult> IngestAsync(
         string policyNumber, int version, DateTime effectiveDate, string fileName,
-        string contentType, Stream content, CancellationToken ct)
+        string contentType, Stream content, CancellationToken ct,
+        IProgress<string>? progress = null)
     {
         // Npgsql 9+ requires Kind=Utc when projecting DateTime onto a
         // "timestamp with time zone" column; an Unspecified kind raised
@@ -88,7 +92,6 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
             var sections = extracted.Sections
                 .Select(s => new ExtractedSection(s.Title, s.Clause, s.Page, Clean(s.Text)))
                 .ToList();
-            _ = cleaned;
 
             var payloads = _chunking.Chunk(new ExtractedDocument(cleaned, sections));
 
@@ -129,12 +132,39 @@ public sealed class DocumentIngestionService : IDocumentIngestionService
                 await _chunks.AddRangeAsync(chunks, ct);
             }
 
+            // Extract structured coverage terms and exclusions from the document text
+            // and persist them so adjudication has deductible/limit/coinsurance/exclusion data.
+            // Uses the full cleaned text (not just new chunks) so re-ingesting the same file
+            // can still enrich an existing version that lacked structured data.
+            //
+            // IMPORTANT: Use a detached CancellationToken with a generous timeout instead of
+            // the HTTP request token. The LLM call (especially Ollama fallback) can take 2+ min
+            // and the browser request often times out before the model finishes, which would
+            // cancel the extraction and lose the results.
+            var coverageExtracted = 0;
+            var exclusionsExtracted = 0;
+            using var extractionCts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            try
+            {
+                (coverageExtracted, exclusionsExtracted) =
+                    await _structuredDataExtractor.ExtractAndPersistAsync(
+                        policyVersion.Id, cleaned, extractionCts.Token);
+            }
+            catch (OperationCanceledException) when (extractionCts.IsCancellationRequested)
+            {
+                _logger.LogWarning(
+                    "Structured-data extraction timed out for version {VersionId} after 5 minutes.",
+                    policyVersion.Id);
+            }
+
             return new IngestionResult
             {
                 DocumentReference = fileName,
                 Status = DocumentStatus.Completed,
                 ChunksCreated = chunks.Count,
-                ChunksSkipped = skipped
+                ChunksSkipped = skipped,
+                CoverageItemsExtracted = coverageExtracted,
+                ExclusionsExtracted = exclusionsExtracted
             };
         }
         catch (Exception ex)

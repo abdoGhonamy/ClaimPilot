@@ -35,6 +35,7 @@ public sealed class DocumentsController : ControllerBase
             policyNumber, version, effectiveDate, file.FileName, file.ContentType, stream, ct);
 
         return Ok(new IngestDocumentResponse(result.DocumentReference, result.Status,
-            result.ChunksCreated, result.ChunksSkipped, result.Error, result.CorrelationId));
+            result.ChunksCreated, result.ChunksSkipped, result.Error, result.CorrelationId,
+            result.CoverageItemsExtracted, result.ExclusionsExtracted));
     }
 }

@@ -61,8 +61,27 @@ public sealed class AskService
         PolicyVersion selected;
         if (incidentDate.HasValue)
         {
-            selected = await _policies.GetApplicableVersionAsync(policy.Id, incidentDate.Value, ct)
-                ?? throw new PolicyVersionNotFoundException(policyNumber, incidentDate.Value);
+            var found = await _policies.GetApplicableVersionAsync(policy.Id, incidentDate.Value, ct);
+            if (found is not null)
+            {
+                selected = found;
+            }
+            else
+            {
+                // No version has EffectiveDate ≤ incidentDate.
+                // For Q&A we fall back to the latest version so the user can still
+                // ask questions about a freshly-ingested policy whose effective date
+                // may be in the future. Adjudication (SupervisorOrchestrator) keeps
+                // the strict check and will reject the claim there.
+                var versions = await _policies.GetVersionsAsync(policy.Id, ct);
+                selected = versions.OrderByDescending(v => v.EffectiveDate).FirstOrDefault()
+                    ?? throw new PolicyVersionNotFoundException(policyNumber, incidentDate.Value);
+
+                _logger.LogWarning(
+                    "No policy version for '{PolicyNumber}' applicable on {Date}; " +
+                    "falling back to latest version {Version} (effective {Effective}) for Q&A.",
+                    policyNumber, incidentDate.Value, selected.Version, selected.EffectiveDate);
+            }
         }
         else
         {

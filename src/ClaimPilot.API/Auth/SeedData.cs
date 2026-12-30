@@ -23,7 +23,7 @@ public sealed class SeedData
         _roles = roles;
     }
 
-    public async Task SeedAsync(CancellationToken ct)
+    public async Task SeedAsync(bool seedDemoUsers, CancellationToken ct)
     {
         var roleNames = new[] { AdjusterRole, SupervisorRole, DirectorRole, ViewerRole };
         foreach (var roleName in roleNames)
@@ -31,6 +31,8 @@ public sealed class SeedData
             if (await _roles.FindByNameAsync(roleName) is null)
                 await _roles.CreateAsync(new IdentityRole(roleName));
         }
+
+        if (!seedDemoUsers) return;
 
         var demoUsers = new[]
         {

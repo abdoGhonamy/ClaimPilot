@@ -45,7 +45,9 @@ public sealed record IngestDocumentResponse(
     int ChunksCreated,
     int ChunksSkipped,
     string? Error,
-    string? CorrelationId);
+    string? CorrelationId,
+    int CoverageItemsExtracted = 0,
+    int ExclusionsExtracted = 0);
 
 public sealed record AskRequest(
     [Required] string Question,

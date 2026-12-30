@@ -11,13 +11,14 @@ namespace ClaimPilot.Tests;
 /// <summary>
 /// Weak (structural) regression guard for the API role model. Decision-changing
 /// review actions (approve/reject/edit) are gated by RequireApprovalAuthority,
-/// which enforces per-role monetary thresholds; assign and priority override stay
-/// supervisor+director; the working queue is open to adjusters, supervisors and
-/// directors, never to viewers.
+/// which enforces per-role monetary thresholds; assign, re-review, and priority
+/// override stay supervisor+director; escalate is adjuster+supervisor; the working
+/// queue is open to adjusters, supervisors and directors, never to viewers.
 /// </summary>
 public class ReviewRoleGuardTests
 {
     private const string AdjusterSupervisorDirector = "Adjuster,Supervisor,Director";
+    private const string AdjusterSupervisor = "Adjuster,Supervisor";
     private const string SupervisorDirector = "Supervisor,Director";
 
     private static Type? ReviewControllerType { get; } =
@@ -52,21 +53,20 @@ public class ReviewRoleGuardTests
             .Should().BeEmpty($"{methodName} must not be restricted by a plain role attribute");
     }
 
-    [Theory]
-    [InlineData("ReReview")]
-    [InlineData("Escalate")]
-    public void OpenActions_AllowAdjustersSupervisorsDirectors(string methodName)
+    [Fact]
+    public void Escalate_AllowsAdjustersAndSupervisorsOnly()
     {
-        var method = ReviewControllerType!.GetMethod(methodName);
-        method.Should().NotBeNull($"action {methodName} must exist");
+        var method = ReviewControllerType!.GetMethod("Escalate");
+        method.Should().NotBeNull("action Escalate must exist");
 
         method!.GetCustomAttributes<AuthorizeAttribute>()
             .Select(a => a.Roles)
-            .Should().Contain(AdjusterSupervisorDirector,
-                $"{methodName} is open to adjusters, supervisors and directors");
+            .Should().Contain(AdjusterSupervisor,
+                "Escalate is open to adjusters and supervisors");
     }
 
     [Theory]
+    [InlineData("ReReview")]
     [InlineData("Assign")]
     [InlineData("OverridePriority")]
     public void SupervisorOnlyActions_ExcludeAdjusters(string methodName)

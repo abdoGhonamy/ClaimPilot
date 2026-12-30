@@ -109,6 +109,7 @@ public static class DependencyInjection
 
     private static IServiceCollection AddDocumentServices(this IServiceCollection services)
     {
+        services.AddScoped<PolicyStructuredDataExtractor>();
         services.AddScoped<IDocumentIngestionService, DocumentIngestionService>();
         services.AddScoped<IChunkingStrategy, StructuralChunkingStrategy>();
         services.AddScoped<IFileTextExtractor, PdfTextExtractor>();

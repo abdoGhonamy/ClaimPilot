@@ -10,6 +10,10 @@ public sealed record IngestionResult
     public Guid? BatchId { get; init; }
     public int ChunksCreated { get; init; }
     public int ChunksSkipped { get; init; }
+    /// <summary>Number of coverage items (limit/deductible/coinsurance) extracted from the document text and persisted.</summary>
+    public int CoverageItemsExtracted { get; init; }
+    /// <summary>Number of exclusions extracted from the document text and persisted.</summary>
+    public int ExclusionsExtracted { get; init; }
     public string? Error { get; init; }
     public string? CorrelationId { get; init; }
 }
@@ -35,5 +39,6 @@ public interface IDocumentIngestionService
         string fileName,
         string contentType,
         Stream content,
-        CancellationToken ct);
+        CancellationToken ct,
+        IProgress<string>? progress = null);
 }

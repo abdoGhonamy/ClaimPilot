@@ -122,8 +122,20 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
             var policy = await _policies.GetByPolicyNumberAsync(claim.PolicyNumber, runCt)
                 ?? throw new DomainException($"Policy {claim.PolicyNumber} not found.");
 
-            var version = await _policies.GetApplicableVersionAsync(policy.Id, claim.IncidentDate, runCt)
-                ?? throw new PolicyVersionNotFoundException(claim.PolicyNumber, claim.IncidentDate);
+            var version = await _policies.GetApplicableVersionAsync(policy.Id, claim.IncidentDate, runCt);
+            if (version is null)
+            {
+                // No version has EffectiveDate ≤ incidentDate. Fall back to the
+                // latest version so freshly-ingested policies with a future or same-day
+                // effective date can still be adjudicated.
+                var versions = await _policies.GetVersionsAsync(policy.Id, runCt);
+                version = versions.OrderByDescending(v => v.EffectiveDate).FirstOrDefault()
+                    ?? throw new PolicyVersionNotFoundException(claim.PolicyNumber, claim.IncidentDate);
+                _logger.LogWarning(
+                    "No policy version for '{PolicyNumber}' applicable on {Date}; " +
+                    "falling back to version {Version} (effective {Effective}) for adjudication.",
+                    claim.PolicyNumber, claim.IncidentDate, version.Version, version.EffectiveDate);
+            }
 
             run.PolicyVersionId = version.Id;
             await _claims.SaveChangesAsync(runCt);
