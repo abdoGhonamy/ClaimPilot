@@ -6,7 +6,7 @@ using ClaimPilot.Domain.Enums;
 namespace ClaimPilot.Infrastructure.Services;
 
 /// <summary>Reads the review queue surfaces for adjusters/supervisors.</summary>
-internal sealed class ReviewQueueReader : IApprovalQueueReader
+public sealed class ReviewQueueReader : IApprovalQueueReader
 {
     private readonly IApprovalRepository _approvals;
     private readonly IClaimRepository _claims;
@@ -49,6 +49,21 @@ internal sealed class ReviewQueueReader : IApprovalQueueReader
 
         var claim = await _claims.GetByIdAsync(item.ClaimId, ct);
 
+        var orderedHistory = item.History.OrderBy(h => h.CreatedAt).ToList();
+        var createdDraft = orderedHistory
+            .FirstOrDefault(h => h.Action == ApprovalAction.Created)?.NewState;
+        var firstEditPrevious = orderedHistory
+            .FirstOrDefault(h => h.Action == ApprovalAction.Edited)?.PreviousState;
+        var lastEditState = orderedHistory
+            .LastOrDefault(h => h.Action == ApprovalAction.Edited)?.NewState;
+
+        var originalDraftJson = Application.Services.CarbonDraftDecision.ExtractDraftFromHistoryState(createdDraft)
+            ?? Application.Services.CarbonDraftDecision.ExtractDraftFromHistoryState(firstEditPrevious)
+            ?? item.Summary;
+
+        var editedDraftJson = Application.Services.CarbonDraftDecision.ExtractDraftFromHistoryState(lastEditState)
+            ?? string.Empty;
+
         // The draft summary carries the JSON draft (original and any edits kept in history).
         return new ApprovalItemDetail(
             item.Id,
@@ -60,27 +75,13 @@ internal sealed class ReviewQueueReader : IApprovalQueueReader
             item.Priority,
             item.SLADeadline,
             item.AssignedTo,
-            OriginalDraftJson: item.History.FirstOrDefault(h => h.Action == ApprovalAction.Created)?.NewState ?? item.Summary,
-            CurrentDraftJson: item.Status == ApprovalStatus.Edited ? item.Summary : item.Summary,
-            EditedDraftJson: item.History.LastOrDefault(h => h.Action == ApprovalAction.Edited)?.NewState ?? string.Empty,
-            ProposedAmount: ExtractAmount(item.Summary),
+            OriginalDraftJson: originalDraftJson,
+            CurrentDraftJson: item.Summary,
+            EditedDraftJson: editedDraftJson,
+            ProposedAmount: Application.Services.CarbonDraftDecision.TryExtractValidProposedAmount(item.Summary),
             item.CreatedAt,
             item.ReviewedAt,
-            item.History.OrderBy(h => h.CreatedAt).Select(h => new ApprovalHistoryView(
+            orderedHistory.Select(h => new ApprovalHistoryView(
                 h.Id, h.Action, h.ReviewerId, h.Comment, h.PreviousState, h.NewState, h.EditDiff, h.CreatedAt)).ToList());
-    }
-
-    private static decimal? ExtractAmount(string? summary)
-    {
-        if (string.IsNullOrWhiteSpace(summary) || !summary.StartsWith('{')) return null;
-        try
-        {
-            using var doc = System.Text.Json.JsonDocument.Parse(summary);
-            if (doc.RootElement.TryGetProperty("proposed_amount", out var amount) &&
-                amount.ValueKind == System.Text.Json.JsonValueKind.Number)
-                return amount.GetDecimal();
-        }
-        catch (System.Text.Json.JsonException) { }
-        return null;
     }
 }

@@ -33,4 +33,19 @@ public class AssignmentRouterTests
 
         Assert.Equal(expected, actual);
     }
+
+    [Theory]
+    [InlineData(Priority.Normal, 4_000, AssigneeRole.Adjuster)]
+    [InlineData(Priority.Normal, 15_000, AssigneeRole.Supervisor)]
+    [InlineData(Priority.Normal, 150_000, AssigneeRole.Director)]
+    [InlineData(Priority.Low, 45_000, AssigneeRole.Supervisor)]
+    public void Compute_WhenProposalIsNull_RoutesUsingOriginalClaimAmount(
+        Priority priority,
+        int claimAmount,
+        AssigneeRole expected)
+    {
+        var actual = AssignmentRouter.Compute(priority, proposedAmount: null, claimAmount: claimAmount, Authority);
+
+        Assert.Equal(expected, actual);
+    }
 }

@@ -1,3 +1,4 @@
+using ClaimPilot.Domain.Services;
 using ClaimPilot.Domain.ValueObjects;
 
 namespace ClaimPilot.Application.Interfaces.Adjudication;
@@ -14,6 +15,8 @@ public sealed record ComputationRequest
     public decimal? CoverageLimit { get; init; }
     public IReadOnlyList<string> ApplicableExclusions { get; init; } = Array.Empty<string>();
     public bool HasApplicableExclusions => ApplicableExclusions.Count > 0;
+    public PolicyReadinessResult? Readiness { get; init; }
+    public bool? IsAdjudicationReady { get; init; }
 }
 
 /// <summary>

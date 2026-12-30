@@ -67,7 +67,9 @@ public sealed record PolicyWordingDto(
     string Status,
     IReadOnlyList<CoverageItemDto> CoverageItems,
     IReadOnlyList<PolicyExclusionDto> Exclusions,
-    IReadOnlyList<PolicySectionDto> Sections);
+    IReadOnlyList<PolicySectionDto> Sections,
+    bool IsSearchable = false,
+    bool IsAdjudicationReady = false);
 
 public sealed record CoverageItemDto(
     string Code, string Name, string Type, decimal? Amount, decimal? PercentageRate, string? Description);

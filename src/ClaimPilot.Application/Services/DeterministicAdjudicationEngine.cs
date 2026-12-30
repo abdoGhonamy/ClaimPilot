@@ -59,6 +59,44 @@ public sealed class DeterministicAdjudicationEngine : IAdjudicationEngine
             };
         }
 
+        var effectiveReadiness = request.IsAdjudicationReady ?? request.Readiness?.IsAdjudicationReady;
+        var hasAnyPricingInput = request.Deductible.HasValue || request.CoinsuranceRate.HasValue || request.CoverageLimit.HasValue;
+        var hasInvalidPricingInput =
+            request.Deductible is < 0m ||
+            request.CoinsuranceRate is <= 0m or > 1m ||
+            request.CoverageLimit is <= 0m;
+
+        if (effectiveReadiness == false || !hasAnyPricingInput || hasInvalidPricingInput)
+        {
+            var reason = request.Readiness?.InsufficiencyReason
+                ?? (hasInvalidPricingInput
+                    ? "Structured coverage terms contain invalid pricing values; manual review is required."
+                    : "Required structured coverage terms are missing for the applicable policy version; manual review is required.");
+
+            steps.Add(new ComputationStep
+            {
+                Step = "missing_structured_coverage",
+                Description = "Missing or incomplete structured coverage terms",
+                Amount = null,
+                Detail = reason
+            });
+
+            return new Computation
+            {
+                ClaimAmount = request.ClaimAmount,
+                Deductible = request.Deductible,
+                CoinsuranceRate = request.CoinsuranceRate,
+                CoverageLimit = request.CoverageLimit,
+                CoinsuranceAmount = null,
+                CoveredAmount = null,
+                Cap = request.CoverageLimit,
+                Payable = 0m,
+                StepTrace = steps,
+                Sufficient = false,
+                InsufficiencyReason = reason
+            };
+        }
+
         if (request.Deductible is { } deductible)
         {
             remaining -= deductible;

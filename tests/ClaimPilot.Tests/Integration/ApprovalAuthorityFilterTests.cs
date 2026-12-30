@@ -231,4 +231,100 @@ public class ApprovalAuthorityFilterTests
 
         context.Result.Should().BeNull();
     }
+
+    [Fact]
+    public async Task Approve_NullProposedAmount_DoesNotFallbackToZero()
+    {
+        var id = Guid.NewGuid();
+        var item = new ApprovalItemDetail(
+            id,
+            "Decision required — CLAIM-2026-010",
+            "{\"decision\":\"InsufficientInformation\",\"proposed_amount\":null}",
+            Guid.NewGuid(),
+            "CLAIM-2026-010",
+            ApprovalStatus.Pending,
+            Priority.Normal,
+            null,
+            AssigneeRole.Adjuster,
+            "{\"decision\":\"InsufficientInformation\",\"proposed_amount\":null}",
+            "{\"decision\":\"InsufficientInformation\",\"proposed_amount\":null}",
+            string.Empty,
+            null,
+            DateTime.UtcNow,
+            null,
+            Array.Empty<ApprovalHistoryView>());
+
+        var context = await RunAsync(Principal("Adjuster"), id.ToString(), item, AuthApprovalAction.Approve);
+
+        var result = context.Result.Should().BeOfType<BadRequestObjectResult>().Subject;
+        result.StatusCode.Should().Be(StatusCodes.Status400BadRequest);
+    }
+
+    [Fact]
+    public async Task Edit_ChecksActualEditedAmount_InsteadOfOriginalProposal()
+    {
+        var item = Item(Guid.NewGuid(), 5_000m, AssigneeRole.Adjuster);
+        var bodyJson = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            comment = "raise payout",
+            editedDecisionJson = "{\"decision\":\"Approve\",\"proposed_amount\":25000,\"rationale\":\"override\"}",
+            editedAmount = 25_000m
+        });
+
+        var http = new DefaultHttpContext { User = Principal("Adjuster") };
+        http.Request.RouteValues["approvalItemId"] = item.Id.ToString();
+        http.Request.Body = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(bodyJson));
+        http.Request.ContentType = "application/json";
+
+        var reader = new FakeApprovalQueueReader();
+        reader.AddItem(item);
+        http.RequestServices = new ServiceCollection()
+            .AddSingleton<IApprovalQueueReader>(reader)
+            .AddSingleton<IAuthorityService>(Authority)
+            .AddSingleton<ILogger<RequireApprovalAuthorityAttribute>>(NullLogger<RequireApprovalAuthorityAttribute>.Instance)
+            .BuildServiceProvider();
+
+        var filterContext = new AuthorizationFilterContext(
+            new ActionContext(http, new RouteData(), new ActionDescriptor()),
+            new List<IFilterMetadata>());
+
+        await new RequireApprovalAuthorityAttribute(AuthApprovalAction.Edit).OnAuthorizationAsync(filterContext);
+
+        var result = filterContext.Result.Should().BeOfType<ObjectResult>().Subject;
+        result.StatusCode.Should().Be(StatusCodes.Status403Forbidden);
+    }
+
+    [Fact]
+    public async Task Edit_ConflictingAmountsInJsonAndBody_ReturnsBadRequest()
+    {
+        var item = Item(Guid.NewGuid(), 5_000m, AssigneeRole.Supervisor);
+        var bodyJson = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            comment = "mismatch",
+            editedDecisionJson = "{\"decision\":\"Approve\",\"proposed_amount\":3000,\"rationale\":\"edited\"}",
+            editedAmount = 4_500m
+        });
+
+        var http = new DefaultHttpContext { User = Principal("Supervisor") };
+        http.Request.RouteValues["approvalItemId"] = item.Id.ToString();
+        http.Request.Body = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(bodyJson));
+        http.Request.ContentType = "application/json";
+
+        var reader = new FakeApprovalQueueReader();
+        reader.AddItem(item);
+        http.RequestServices = new ServiceCollection()
+            .AddSingleton<IApprovalQueueReader>(reader)
+            .AddSingleton<IAuthorityService>(Authority)
+            .AddSingleton<ILogger<RequireApprovalAuthorityAttribute>>(NullLogger<RequireApprovalAuthorityAttribute>.Instance)
+            .BuildServiceProvider();
+
+        var filterContext = new AuthorizationFilterContext(
+            new ActionContext(http, new RouteData(), new ActionDescriptor()),
+            new List<IFilterMetadata>());
+
+        await new RequireApprovalAuthorityAttribute(AuthApprovalAction.Edit).OnAuthorizationAsync(filterContext);
+
+        var result = filterContext.Result.Should().BeOfType<BadRequestObjectResult>().Subject;
+        result.StatusCode.Should().Be(StatusCodes.Status400BadRequest);
+    }
 }

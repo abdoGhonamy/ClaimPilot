@@ -5,6 +5,13 @@ namespace ClaimPilot.Application.Services;
 
 public static class AssignmentRouter
 {
+    public static AssigneeRole Compute(
+        Priority priority,
+        decimal? proposedAmount,
+        decimal claimAmount,
+        IAuthorityService authority)
+        => Compute(priority, proposedAmount ?? claimAmount, authority);
+
     public static AssigneeRole Compute(Priority priority, decimal amount, IAuthorityService authority)
     {
         var tier = priority switch

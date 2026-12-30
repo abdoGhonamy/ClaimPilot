@@ -32,6 +32,10 @@ public sealed class ApprovalRepository : IApprovalRepository
 
     public Task AddHistoryAsync(ApprovalHistory history, CancellationToken ct)
     {
+        if (history.ApprovalItem is not null && _db.Entry(history.ApprovalItem).State == EntityState.Detached)
+        {
+            _db.Attach(history.ApprovalItem).State = EntityState.Modified;
+        }
         _db.ApprovalHistories.Add(history);
         return _db.SaveChangesAsync(ct);
     }

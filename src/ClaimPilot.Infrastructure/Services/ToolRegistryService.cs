@@ -129,13 +129,18 @@ public sealed class ToolRegistryService : IToolRegistry
         var version = await _policies.GetApplicableVersionAsync(policy.Id, incidentDate, ct)
             ?? throw new PolicyVersionNotFoundException(policyNumber, incidentDate);
 
-        var coverage = await _policies.GetCoverageItemsAsync(version.Id, ct);
+        var coverage = (await _policies.GetCoverageItemsAsync(version.Id, ct))
+            .Where(c => c.IsActive)
+            .ToList();
+        var activeDeductible = coverage
+            .FirstOrDefault(x => x.Type == CoverageType.Deductible && x.Amount is >= 0m)?.Amount;
         var exclusions = (await _policies.GetExclusionsAsync(version.Id, ct))
+            .Where(e => e.IsActive)
             .Select(e => new PolicyExclusionLine(e.Code, e.Name, e.Description ?? string.Empty)).ToList();
 
         var result = new PolicyMatchResult(policy.Id, version.Id, version.Version, version.EffectiveDate,
             coverage.Select(c => new CoverageLine(c.Code, c.Name, c.Amount,
-                coverage.FirstOrDefault(x => x.Type == CoverageType.Deductible)?.Amount,
+                activeDeductible,
                 c.PercentageRate, c.Description ?? string.Empty)).ToList(),
             exclusions);
         _logger.LogInformation("RetrievePolicyVersioned returned for run {RunId}: {Json}",
@@ -148,7 +153,9 @@ public sealed class ToolRegistryService : IToolRegistry
         if (!Guid.TryParse(Get(p, "version_id"), out var versionId))
             throw new DomainException("list_coverage_items requires version_id.");
 
-        var coverage = await _policies.GetCoverageItemsAsync(versionId, ct);
+        var coverage = (await _policies.GetCoverageItemsAsync(versionId, ct))
+            .Where(c => c.IsActive)
+            .ToList();
         return JsonSerializer.Serialize(coverage.Select(c => new CoverageLine(
             c.Code, c.Name, c.Amount, c.Type == CoverageType.Deductible ? c.Amount : null,
             c.PercentageRate, c.Description ?? string.Empty)).ToList());
@@ -228,21 +235,25 @@ public sealed class ToolRegistryService : IToolRegistry
         if (string.IsNullOrWhiteSpace(decisionJson))
             throw new DomainException("draft_adjudication requires decision_json.");
 
+        if (!CarbonDraftDecision.TryParseDraft(decisionJson, out var parsed, out var parseError) || parsed is null)
+            throw new ValidationException(parseError ?? "draft_adjudication received an invalid decision_json payload.");
+
         // The gated write: we persist only a numbered draft, never a final decision.
         var decision = new Decision
         {
             AdjudicationRunId = run.Id,
             AdjudicationRun = run,
-            DecisionType = ExtractType(decisionJson),
-            ApprovedAmount = ExtractAmount(decisionJson),
-            Rationale = decisionJson,
+            DecisionType = parsed.DecisionType,
+            ApprovedAmount = parsed.ProposedAmount,
+            Rationale = parsed.NormalizedJson,
+            CitationsJson = parsed.CitationsJson,
             IsFinal = false
         };
 
         var db = await SaveDraftAsync(decision, ct);
         await _audit.RecordAsync(new AuditLogEntry(
             "Decision", db.Id, "DraftCreated", ActorId: "system",
-            After: decisionJson, RunId: runId.ToString()), ct);
+            After: parsed.NormalizedJson, RunId: runId.ToString()), ct);
 
         return JsonSerializer.Serialize(new DraftAdjudicationResult(true,
             $"Draft decision saved but NOT final. Awaiting human approval. draft_id={db.Id}", null));
@@ -293,33 +304,6 @@ public sealed class ToolRegistryService : IToolRegistry
         }, ct);
 
         return JsonSerializer.Serialize(new { recorded = true, anomaly_id = db.Id });
-    }
-
-    private static decimal? ExtractAmount(string decisionJson)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(decisionJson);
-            if (doc.RootElement.TryGetProperty("proposed_amount", out var a) && a.ValueKind == JsonValueKind.Number)
-                return a.GetDecimal();
-        }
-        catch (JsonException) { }
-        return null;
-    }
-
-    private static DecisionType ExtractType(string decisionJson)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(decisionJson);
-            if (doc.RootElement.TryGetProperty("decision", out var d))
-            {
-                if (d.GetString() == "Reject") return DecisionType.Reject;
-                if (d.GetString() == "InsufficientInformation") return DecisionType.InsufficientInformation;
-            }
-        }
-        catch (JsonException) { }
-        return DecisionType.Approve;
     }
 
     private static string Get(IReadOnlyDictionary<string, string> parameters, string key)

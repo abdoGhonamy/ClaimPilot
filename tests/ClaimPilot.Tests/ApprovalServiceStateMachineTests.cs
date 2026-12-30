@@ -20,7 +20,10 @@ public class ApprovalServiceStateMachineTests
         _service = new ApprovalService(_repository, _audit, new FakeClaimRepository(), NullLogger<ApprovalService>.Instance);
     }
 
-    private ApprovalItem NewPendingItem(Guid? id = null, ApprovalStatus status = ApprovalStatus.Pending)
+    private ApprovalItem NewPendingItem(
+        Guid? id = null,
+        ApprovalStatus status = ApprovalStatus.Pending,
+        string? summary = "{\"decision\":\"Approve\",\"proposed_amount\":4500,\"rationale\":\"Covered under collision terms.\"}")
     {
         var item = new ApprovalItem
         {
@@ -29,7 +32,8 @@ public class ApprovalServiceStateMachineTests
             RunId = Guid.NewGuid(),
             Status = status,
             Priority = Priority.Normal,
-            Title = "Decision required — CLAIM-2023-001"
+            Title = "Decision required — CLAIM-2023-001",
+            Summary = summary
         };
         _repository.AddSeed(item);
         return item;
@@ -88,7 +92,7 @@ public class ApprovalServiceStateMachineTests
         var item = NewPendingItem();
 
         var result = await _service.EditAsync(item.Id,
-            new EditRequest("supervisor", "adjust amount", "{\"amount\":4000}", 4000m), CancellationToken.None);
+            new EditRequest("supervisor", "adjust amount", "{\"decision\":\"Approve\",\"proposed_amount\":4000,\"rationale\":\"Adjusted\"}", 4000m), CancellationToken.None);
 
         result.NewStatus.Should().Be(ApprovalStatus.Pending);
         item.Status.Should().Be(ApprovalStatus.Edited);

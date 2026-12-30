@@ -8,7 +8,9 @@ using ClaimPilot.API.Auth;
 using ClaimPilot.API.Dtos;
 using ClaimPilot.Application.Interfaces.Review;
 using ClaimPilot.Application.Interfaces.Trace;
+using ClaimPilot.Application.Services;
 using ClaimPilot.Domain.Enums;
+using ClaimPilot.Domain.Exceptions;
 
 namespace ClaimPilot.API.Controllers;
 
@@ -20,12 +22,18 @@ public sealed class ReviewController : ControllerBase
     private readonly IApprovalQueueReader _queue;
     private readonly IApprovalService _service;
     private readonly ITraceService _trace;
+    private readonly IAuthorityService? _authority;
 
-    public ReviewController(IApprovalQueueReader queue, IApprovalService service, ITraceService trace)
+    public ReviewController(
+        IApprovalQueueReader queue,
+        IApprovalService service,
+        ITraceService trace,
+        IAuthorityService? authority = null)
     {
         _queue = queue;
         _service = service;
         _trace = trace;
+        _authority = authority;
     }
 
     [HttpGet]
@@ -64,10 +72,28 @@ public sealed class ReviewController : ControllerBase
 
         var exclusions = trace.Where(row => row.EntityType == "ToolCall" && row.Action == "CheckExclusion")
             .Select(ParseExclusion).Where(row => row is not null).Cast<ReviewExclusionDto>().ToList();
-        var anomalies = trace.Where(row => row.EntityType == "ToolCall" && row.Action == "RecordAnomaly")
-            .Select(ParseAnomaly).Where(row => row is not null).Cast<ReviewAnomalyDto>().ToList();
+
+        var anomalies = trace
+            .Where(row => (row.EntityType == "ToolCall" && row.Action == "RecordAnomaly") || row.EntityType == "Anomaly")
+            .Select(ParseAnomaly)
+            .Where(row => row is not null)
+            .Cast<ReviewAnomalyDto>()
+            .GroupBy(a => $"{a.Type}|{a.Description}", StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+
         var computation = trace.LastOrDefault(row => row.EntityType == "Computation" && row.Action == "completed");
         var (steps, reason) = ParseComputation(computation?.After);
+
+        if (steps.Any(s => string.Equals(s.Step, "missing_structured_coverage", StringComparison.OrdinalIgnoreCase)) &&
+            anomalies.All(a => !string.Equals(a.Type, "missing_structured_coverage", StringComparison.OrdinalIgnoreCase)))
+        {
+            anomalies.Insert(0, new ReviewAnomalyDto(
+                "missing_structured_coverage",
+                AnomalySeverity.Warning.ToString(),
+                reason ?? "Required structured coverage terms are missing for the applicable policy version; manual review is required.",
+                $"run={runId}"));
+        }
 
         return Ok(new ReviewExplanationDto(runId, exclusions, anomalies, steps, reason));
     }
@@ -76,7 +102,26 @@ public sealed class ReviewController : ControllerBase
     [RequireApprovalAuthority(Auth.ApprovalAction.Approve)]
     [ProducesResponseType<ReviewActionResult>(StatusCodes.Status200OK)]
     public async Task<ActionResult<ReviewActionResult>> Approve(Guid approvalItemId, [FromBody] ReviewApproveBody request, CancellationToken ct)
-        => Ok(await _service.ApproveAsync(approvalItemId, new ApproveRequest(ReviewerId(), request.Comment), ct));
+    {
+        var authority = ResolveAuthority();
+        if (authority is not null && User.Identity is { IsAuthenticated: true })
+        {
+            var detail = await _queue.GetAsync(approvalItemId, ct);
+            if (detail is not null &&
+                CarbonDraftDecision.TryValidateFinalizable(detail.CurrentDraftJson ?? detail.Summary, out var finalizable, out _) &&
+                finalizable is not null)
+            {
+                if (!await authority.CanApproveAsync(User, finalizable.Amount, "Approve", ct))
+                {
+                    var budget = authority.GetThresholdForUser(User);
+                    throw new GatedWriteException(
+                        $"Your approval authority (${budget:N2}) does not cover this amount (${finalizable.Amount:N2}). Please escalate this item to a higher role.");
+                }
+            }
+        }
+
+        return Ok(await _service.ApproveAsync(approvalItemId, new ApproveRequest(ReviewerId(), request.Comment), ct));
+    }
 
     [HttpPost("{approvalItemId:guid}/reject")]
     [RequireApprovalAuthority(Auth.ApprovalAction.Reject)]
@@ -86,8 +131,27 @@ public sealed class ReviewController : ControllerBase
     [HttpPost("{approvalItemId:guid}/edit")]
     [RequireApprovalAuthority(Auth.ApprovalAction.Edit)]
     public async Task<ActionResult<ReviewActionResult>> Edit(Guid approvalItemId, [FromBody] ReviewEditBody request, CancellationToken ct)
-        => Ok(await _service.EditAsync(approvalItemId,
+    {
+        if (!CarbonDraftDecision.TryValidateEdit(request.EditedDecisionJson, request.EditedAmount, out var validated, out var error) ||
+            validated is null)
+        {
+            throw new ValidationException(error ?? "Invalid edited decision.");
+        }
+
+        var authority = ResolveAuthority();
+        if (authority is not null && User.Identity is { IsAuthenticated: true })
+        {
+            if (!await authority.CanApproveAsync(User, validated.Amount, "Edit", ct))
+            {
+                var budget = authority.GetThresholdForUser(User);
+                throw new GatedWriteException(
+                    $"Your approval authority (${budget:N2}) does not cover this amount (${validated.Amount:N2}). Please escalate this item to a higher role.");
+            }
+        }
+
+        return Ok(await _service.EditAsync(approvalItemId,
             new EditRequest(ReviewerId(), request.Comment, request.EditedDecisionJson, request.EditedAmount), ct));
+    }
 
     [HttpPost("{approvalItemId:guid}/re-review")]
     [Authorize(Roles = "Adjuster,Supervisor,Director")]
@@ -110,6 +174,9 @@ public sealed class ReviewController : ControllerBase
     public async Task<ActionResult<ReviewActionResult>> OverridePriority(Guid approvalItemId, [FromBody] ReviewPriorityBody request, CancellationToken ct)
         => Ok(await _service.OverridePriorityAsync(approvalItemId,
             new PriorityOverrideRequest(ReviewerId(), request.NewPriority, request.Comment), ct));
+
+    private IAuthorityService? ResolveAuthority()
+        => _authority ?? HttpContext?.RequestServices?.GetService<IAuthorityService>();
 
     private string ReviewerId() => User.Identity?.Name ?? "anonymous";
 
@@ -145,9 +212,9 @@ public sealed class ReviewController : ControllerBase
         {
             using var input = JsonDocument.Parse(row.Before ?? "{}");
             return new ReviewAnomalyDto(
-                input.RootElement.TryGetProperty("type", out var type) ? type.GetString() ?? "Unknown" : "Unknown",
-                input.RootElement.TryGetProperty("severity", out var severity) ? severity.GetString() ?? "Info" : "Info",
-                input.RootElement.TryGetProperty("description", out var description) ? description.GetString() ?? "No description" : "No description",
+                input.RootElement.TryGetProperty("type", out var type) ? type.GetString() ?? (row.Action ?? "Unknown") : (row.Action ?? "Unknown"),
+                input.RootElement.TryGetProperty("severity", out var severity) ? severity.GetString() ?? "Warning" : "Warning",
+                input.RootElement.TryGetProperty("description", out var description) ? description.GetString() ?? (row.Message ?? "No description") : (row.Message ?? "No description"),
                 input.RootElement.TryGetProperty("evidence", out var evidence) ? evidence.GetString() : null);
         }
         catch (JsonException) { return null; }
@@ -163,7 +230,7 @@ public sealed class ReviewController : ControllerBase
                 ? source.EnumerateArray().Select(step => new ReviewComputationStepDto(
                     step.TryGetProperty("Step", out var name) ? name.GetString() ?? "Step" : "Step",
                     step.TryGetProperty("Description", out var description) ? description.GetString() ?? "" : "",
-                    step.TryGetProperty("Amount", out var amount) && amount.TryGetDecimal(out var number) ? number : null,
+                    step.TryGetProperty("Amount", out var amount) && amount.ValueKind == JsonValueKind.Number && amount.TryGetDecimal(out var number) ? number : null,
                     step.TryGetProperty("Detail", out var detail) ? detail.GetString() : null)).ToList()
                 : new List<ReviewComputationStepDto>();
             return (steps, value.RootElement.TryGetProperty("InsufficiencyReason", out var reason) ? reason.GetString() : null);

@@ -98,4 +98,46 @@ public class DeterministicAdjudicationEngineTests
         result.Payable.Should().Be(5000m);
         result.Payable.Should().NotBe(99999m);
     }
+
+    [Fact]
+    public void EmptyPricingRequest_MarksInsufficientWithMissingCoverageStep()
+    {
+        var result = _engine.Compute(new ComputationRequest
+        {
+            ClaimAmount = 10_000m
+        });
+
+        result.Payable.Should().Be(0m);
+        result.Sufficient.Should().BeFalse();
+        result.StepTrace.Should().ContainSingle(s => s.Step == "missing_structured_coverage");
+    }
+
+    [Fact]
+    public void ExplicitFalseReadiness_NeverImpliesFullCoverageEvenWithDeductible()
+    {
+        var result = _engine.Compute(new ComputationRequest
+        {
+            ClaimAmount = 10_000m,
+            Deductible = 500m,
+            IsAdjudicationReady = false
+        });
+
+        result.Payable.Should().Be(0m);
+        result.Sufficient.Should().BeFalse();
+        result.StepTrace.Should().ContainSingle(s => s.Step == "missing_structured_coverage");
+    }
+
+    [Fact]
+    public void NegativeClaimAmount_MarksInsufficientWithoutMissingCoverageStep()
+    {
+        var result = _engine.Compute(new ComputationRequest
+        {
+            ClaimAmount = -150m
+        });
+
+        result.Payable.Should().Be(0m);
+        result.Sufficient.Should().BeFalse();
+        result.InsufficiencyReason.Should().Be("No claim amount provided.");
+        result.StepTrace.Should().NotContain(s => s.Step == "missing_structured_coverage");
+    }
 }
