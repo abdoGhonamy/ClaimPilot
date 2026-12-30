@@ -36,4 +36,8 @@ public interface IDocumentIngestionService
         string contentType,
         Stream content,
         CancellationToken ct);
+
+    Task<IngestionResult> IngestAsync(string policyNumber, int version, DateTime effectiveDate,
+        string fileName, string contentType, Stream content, string actorId, string correlationId, CancellationToken ct)
+        => IngestAsync(policyNumber, version, effectiveDate, fileName, contentType, content, ct);
 }

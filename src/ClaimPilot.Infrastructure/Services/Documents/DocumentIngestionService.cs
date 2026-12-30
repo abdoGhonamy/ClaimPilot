@@ -1,190 +1,218 @@
-using System.Security.Cryptography;
-using System.Text;
-
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Npgsql;
 
 using ClaimPilot.Application.Interfaces.AI;
 using ClaimPilot.Application.Interfaces.Documents;
 using ClaimPilot.Application.Interfaces.Repositories;
 using ClaimPilot.Domain.Entities;
 using ClaimPilot.Domain.Enums;
+using ClaimPilot.Domain.Services;
+using ClaimPilot.Infrastructure.Data;
 
 namespace ClaimPilot.Infrastructure.Services.Documents;
 
-/// <summary>
-/// End-to-end ingestion pipeline:
-/// validate → extract → clean → detect sections/clauses → structural chunks →
-/// embed → store. Idempotent via the ContentHash of each chunk.
-/// </summary>
-public sealed class DocumentIngestionService : IDocumentIngestionService
+public sealed class DocumentIngestionService(
+    AppDbContext db, IPolicyRepository policies, IChunkRepository chunks,
+    IEmbeddingProviderResolver providers, IEnumerable<IFileTextExtractor> extractors,
+    IChunkingStrategy chunking, ILogger<DocumentIngestionService> logger,
+    IConfiguration? configuration = null) : IDocumentIngestionService
 {
-    private readonly IPolicyRepository _policies;
-    private readonly IChunkRepository _chunks;
-    private readonly IEmbeddingProviderResolver _embeddingProviders;
-    private readonly IFileTextExtractor[] _extractors;
-    private readonly IChunkingStrategy _chunking;
-    private readonly ILogger<DocumentIngestionService> _logger;
-
-    public DocumentIngestionService(
-        IPolicyRepository policies,
-        IChunkRepository chunks,
-        IEmbeddingProviderResolver embeddingProviders,
-        IEnumerable<IFileTextExtractor> extractors,
-        IChunkingStrategy chunking,
-        ILogger<DocumentIngestionService> logger)
+    private sealed record Part(IngestedChunkPayload Text, string[] Hashes)
     {
-        _policies = policies;
-        _chunks = chunks;
-        _embeddingProviders = embeddingProviders;
-        _extractors = extractors.ToArray();
-        _chunking = chunking;
-        _logger = logger;
+        public StoredChunk? Existing { get; set; }
+        public Dictionary<EmbeddingKey, float[]> Vectors { get; } = new();
+        public bool Has(EmbeddingKey key) => Existing?.Embeddings.Contains(key) == true;
     }
 
-    public async Task<IngestionResult> IngestAsync(
-        string policyNumber, int version, DateTime effectiveDate, string fileName,
-        string contentType, Stream content, CancellationToken ct)
+    public Task<IngestionResult> IngestAsync(string policyNumber, int version, DateTime effectiveDate,
+        string fileName, string contentType, Stream content, CancellationToken ct)
+        => IngestAsync(policyNumber, version, effectiveDate, fileName, contentType, content,
+            "system", Guid.NewGuid().ToString(), ct);
+
+    public async Task<IngestionResult> IngestAsync(string policyNumber, int version, DateTime effectiveDate,
+        string fileName, string contentType, Stream content, string actorId, string correlationId, CancellationToken ct)
     {
-        // Npgsql 9+ requires Kind=Utc when projecting DateTime onto a
-        // "timestamp with time zone" column; an Unspecified kind raised
-        // DbUpdateException/500 during chunk persistence. Normalize once here
-        // so every effective-date write path uses UTC.
-        effectiveDate = DateTime.SpecifyKind(effectiveDate, DateTimeKind.Utc);
-        var extractor = _extractors.FirstOrDefault(e => e.Supports(contentType, fileName));
-        if (extractor is null)
+        ct.ThrowIfCancellationRequested();
+        var batchId = Guid.NewGuid();
+        var result = new IngestionResult
         {
-            return new IngestionResult
-            {
-                DocumentReference = fileName,
-                Status = DocumentStatus.Failed,
-                Error = $"Unsupported file type: {contentType}"
-            };
-        }
+            BatchId = batchId, DocumentReference = fileName, Status = DocumentStatus.Failed, CorrelationId = correlationId
+        };
+        policyNumber = policyNumber?.Trim() ?? "";
+        if (policyNumber.Length is 0 or > 64 || version < 0 || effectiveDate == default ||
+            content is not { CanRead: true } || (content.CanSeek && content.Position >= content.Length))
+            return result with { Error = "Invalid policy, version, effective date or empty file." };
+        effectiveDate = effectiveDate.Kind == DateTimeKind.Local ? effectiveDate.ToUniversalTime()
+            : DateTime.SpecifyKind(effectiveDate, DateTimeKind.Utc);
 
-        var policy = await _policies.GetByPolicyNumberAsync(policyNumber, ct);
-        if (policy is null)
-        {
-            policy = new Policy { PolicyNumber = policyNumber, ProductLine = "Unknown", Name = policyNumber };
-            await _policies.AddAsync(policy, ct);
-        }
-
-        var policyVersion = await _policies.GetVersionAsync(policy.Id, version, ct);
-        if (policyVersion is null)
-        {
-            policyVersion = new PolicyVersion
-            {
-                PolicyId = policy.Id,
-                Policy = policy,
-                Version = version,
-                EffectiveDate = effectiveDate
-            };
-            await _policies.AddVersionAsync(policyVersion, ct);
-        }
-
+        IngestedChunkPayload[] payloads;
         try
         {
-            var extracted = await extractor.ExtractAsync(content, fileName, ct);
-            var cleaned = Clean(extracted.FullText);
-            var sections = extracted.Sections
-                .Select(s => new ExtractedSection(s.Title, s.Clause, s.Page, Clean(s.Text)))
-                .ToList();
-            _ = cleaned;
+            var extractor = extractors.FirstOrDefault(e => e.Supports(contentType, fileName));
+            if (extractor is null) return result with { Error = "Unsupported document type." };
+            var raw = await extractor.ExtractAsync(content, fileName, ct);
+            ct.ThrowIfCancellationRequested();
+            var document = new ExtractedDocument(Clean(raw.FullText),
+                raw.Sections.Select(s => s with { Text = Clean(s.Text) }).ToList());
+            payloads = chunking.Chunk(document).Where(x => !string.IsNullOrWhiteSpace(x.Content)).ToArray();
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "Extraction failed for ingestion {BatchId}", batchId);
+            return result with { Error = "Could not extract text from the uploaded document." };
+        }
+        ct.ThrowIfCancellationRequested();
+        if (payloads.Length == 0)
+            return result with { Error = "No extractable text was found in the uploaded document." };
+        if (payloads.Any(p => p.Section.Length > 256 || p.Clause.Length > 256))
+            return result with { Error = "A section or clause exceeds 256 characters." };
 
-            var payloads = _chunking.Chunk(new ExtractedDocument(cleaned, sections));
+        var parts = payloads.Select(p => new Part(p, PolicyContentHasher.GetLookupCandidates(
+            policyNumber, version, p.Section, p.Clause, p.Content))).DistinctBy(p => p.Hashes[0]).ToArray();
+        var candidates = parts.SelectMany(p => p.Hashes).Distinct().ToArray();
+        for (var attempt = 1; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var policy = await policies.GetByPolicyNumberAsync(policyNumber, ct);
+            var versions = policy is null ? Array.Empty<PolicyVersion>() : await policies.GetVersionsAsync(policy.Id, ct);
+            var current = versions.SingleOrDefault(v => v.Version == version);
+            if (current is not null && current.EffectiveDate != effectiveDate)
+                logger.LogWarning("Preserving effective date {Date} for existing version {VersionId}",
+                    current.EffectiveDate, current.Id);
 
-            var chunks = new List<PolicyChunk>();
-            var skipped = 0;
-
-            foreach (var payload in payloads)
+            var existing = current is null ? new Dictionary<string, StoredChunk>()
+                : (await chunks.GetByVersionAndHashesAsync(current.Id, candidates, ct)).ToDictionary(c => c.ContentHash);
+            foreach (var part in parts)
             {
-                ct.ThrowIfCancellationRequested();
+                // Content-only seed hashes are ambiguous across clauses.
+                part.Existing = part.Hashes.Select(existing.GetValueOrDefault).FirstOrDefault(c =>
+                    c != null && c.Section == part.Text.Section && c.Clause == part.Text.Clause && c.Content == part.Text.Content);
+            }
+            if (attempt == 1) await PrepareVectorsAsync(parts, ct);
+            ct.ThrowIfCancellationRequested();
 
-                var hash = ComputeHash($"{policyNumber}|v{version}|{payload.Section}|{payload.Clause}|{payload.Content}");
-                if (await _chunks.ExistsByHashAsync(hash, ct))
+            try
+            {
+                await using var tx = await db.Database.BeginTransactionAsync(ct);
+                if (policy is null)
                 {
-                    skipped++;
-                    continue;
+                    policy = new Policy { Id = Guid.NewGuid(), PolicyNumber = policyNumber, Name = policyNumber, ProductLine = "Unknown" };
+                    db.Policies.Add(policy);
+                }
+                if (current is null)
+                {
+                    current = new PolicyVersion
+                    {
+                        Id = Guid.NewGuid(), PolicyId = policy.Id, Version = version, EffectiveDate = effectiveDate,
+                        SupersedesVersionId = versions.Where(v => v.Version < version).MaxBy(v => v.Version)?.Id
+                    };
+                    db.PolicyVersions.Add(current);
                 }
 
-                chunks.Add(new PolicyChunk
+                var created = StageChunks(current.Id, parts);
+                var skipped = payloads.Length - created;
+                db.AuditLogs.Add(new AuditLog
                 {
-                    PolicyVersionId = policyVersion.Id,
-                    PolicyVersion = policyVersion,
-                    Content = payload.Content,
-                    Section = payload.Section,
-                    Clause = payload.Clause,
-                    Page = payload.Page,
-                    ContentHash = hash
+                    Id = Guid.NewGuid(), EntityType = "PolicyVersion", EntityId = current.Id, Action = "Ingested",
+                    ActorId = actorId, CorrelationId = correlationId, RunId = batchId.ToString(),
+                    After = JsonSerializer.Serialize(new { policyNumber, version, created, skipped })
+                });
+                await db.SaveChangesAsync(ct);
+                await tx.CommitAsync(ct);
+                return result with { Status = DocumentStatus.Completed, ChunksCreated = created, ChunksSkipped = skipped };
+            }
+            catch (DbUpdateException ex) when (attempt < 3 && IsUploadRace(ex.InnerException))
+            {
+                // Disposing the uncommitted transaction rolled back the whole attempt.
+                db.ChangeTracker.Clear();
+                logger.LogInformation("Reloading concurrent ingestion winner for batch {BatchId}", batchId);
+            }
+            catch
+            {
+                db.ChangeTracker.Clear();
+                throw;
+            }
+        }
+    }
+
+    private async Task PrepareVectorsAsync(Part[] parts, CancellationToken ct)
+    {
+        if (!string.Equals(configuration?["AI:Provider"], "Deterministic", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var pipeline in new[] { AiPipeline.Ollama, AiPipeline.Gemini })
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    var provider = providers.Get(pipeline);
+                    var key = new EmbeddingKey(provider.ProviderName, provider.ModelName);
+                    var pending = parts.Where(p => !p.Has(key)).ToArray();
+                    if (pending.Length == 0) continue;
+                    var texts = pending.Select(p => $"{p.Text.Section} {p.Text.Clause}\n{p.Text.Content}").ToArray();
+                    var batch = await provider.EmbedBatchAsync(texts, ct);
+                    if (batch.Length != pending.Length || batch.Any(r => r.Provider != key.Provider ||
+                        r.Model != key.Model || r.Vector.Length != 768 || !r.Vector.All(float.IsFinite)))
+                        throw new InvalidDataException("Invalid embedding batch.");
+                    for (var i = 0; i < batch.Length; ++i) pending[i].Vectors.Add(key, batch[i].Vector);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    logger.LogWarning(ex, "{Provider} embeddings deferred until replay", pipeline);
+                }
+            }
+        }
+        foreach (var part in parts)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (part.Existing?.Embeddings.Any(k => k.Provider == "ollama") == true ||
+                part.Vectors.Keys.Any(k => k.Provider == "ollama")) continue;
+            part.Vectors.Add(new EmbeddingKey("ollama", DeterministicEmbeddingGenerator.Model),
+                DeterministicEmbeddingGenerator.Generate(part.Text.Content));
+        }
+    }
+
+    private int StageChunks(Guid versionId, Part[] parts)
+    {
+        var created = 0;
+        foreach (var part in parts)
+        {
+            var chunkId = part.Existing?.Id ?? Guid.NewGuid();
+            if (part.Existing is null)
+            {
+                var p = part.Text;
+                db.PolicyChunks.Add(new PolicyChunk
+                {
+                    Id = chunkId, PolicyVersionId = versionId, Section = p.Section, Clause = p.Clause,
+                    Content = p.Content, Page = p.Page, ContentHash = part.Hashes[0],
+                    TokenCount = (int)Math.Ceiling(p.Content.Length / 4d),
+                    Embedding = part.Vectors.FirstOrDefault(pair => pair.Key.Provider == "ollama").Value
+                });
+                created++;
+            }
+            foreach (var (key, vector) in part.Vectors)
+            {
+                if (part.Has(key) || (key.Model == DeterministicEmbeddingGenerator.Model &&
+                    part.Existing?.Embeddings.Any(k => k.Provider == "ollama") == true)) continue;
+                db.PolicyChunkEmbeddings.Add(new PolicyChunkEmbedding
+                {
+                    Id = Guid.NewGuid(), PolicyChunkId = chunkId, Provider = key.Provider, Model = key.Model, Vector = vector
                 });
             }
-
-            if (chunks.Count > 0)
-            {
-                // Each provider owns a distinct vector space. A Gemini outage must not
-                // discard the local Ollama index; a later re-index can fill Gemini.
-                var texts = chunks.Select(c => $"{c.Section} {c.Clause}\n{c.Content}").ToList();
-                await AddProviderEmbeddingsAsync(chunks, texts, AiPipeline.Ollama, required: true, ct);
-                await AddProviderEmbeddingsAsync(chunks, texts, AiPipeline.Gemini, required: false, ct);
-
-                await _chunks.AddRangeAsync(chunks, ct);
-            }
-
-            return new IngestionResult
-            {
-                DocumentReference = fileName,
-                Status = DocumentStatus.Completed,
-                ChunksCreated = chunks.Count,
-                ChunksSkipped = skipped
-            };
         }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Ingestion failed for {File}", fileName);
-            return new IngestionResult
-            {
-                DocumentReference = fileName,
-                Status = DocumentStatus.Failed,
-                Error = ex.Message
-            };
-        }
+        return created;
     }
 
-    private async Task AddProviderEmbeddingsAsync(IReadOnlyList<PolicyChunk> chunks, IReadOnlyList<string> texts,
-        AiPipeline pipeline, bool required, CancellationToken ct)
+    private static bool IsUploadRace(Exception? ex) => ex is PostgresException
     {
-        try
-        {
-            var provider = _embeddingProviders.Get(pipeline);
-            var vectors = await provider.EmbedBatchAsync(texts, ct);
-            for (var i = 0; i < chunks.Count; i++)
-            {
-                chunks[i].Embeddings.Add(new PolicyChunkEmbedding
-                {
-                    PolicyChunk = chunks[i], Provider = provider.ProviderName, Model = provider.ModelName, Vector = vectors[i].Vector
-                });
-                if (pipeline == AiPipeline.Ollama) chunks[i].Embedding = vectors[i].Vector; // legacy compatibility
-            }
-        }
-        catch (Exception ex) when (!required)
-        {
-            _logger.LogWarning(ex, "{Provider} embeddings were deferred; Ollama remains searchable.", pipeline);
-        }
-    }
+        SqlState: PostgresErrorCodes.UniqueViolation,
+        ConstraintName: "AK_Policies_PolicyNumber" or "IX_Policies_PolicyNumber" or
+            "IX_PolicyVersions_PolicyId_Version" or "IX_PolicyChunks_PolicyVersionId_ContentHash" or
+            "IX_PolicyChunkEmbeddings_PolicyChunkId_Provider_Model"
+    };
 
-    private static string Clean(string text)
-    {
-        var result = new StringBuilder(text.Length);
-        foreach (var ch in text)
-        {
-            if (ch == '\r' || ch == '\t') continue;
-            result.Append(ch);
-        }
-        return result.ToString();
-    }
-
-    private static string ComputeHash(string input)
-    {
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(input));
-        return Convert.ToHexStringLower(bytes);
-    }
+    private static string Clean(string text) => text.Replace("\r\n", "\n").Replace('\r', '\n')
+        .Replace('\t', ' ').Replace('\u00a0', ' ');
 }

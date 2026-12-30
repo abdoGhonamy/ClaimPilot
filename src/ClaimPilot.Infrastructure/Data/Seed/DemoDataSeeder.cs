@@ -1,5 +1,5 @@
-using System.Security.Cryptography;
-using System.Text;
+using ClaimPilot.Domain.Services;
+using ClaimPilot.Infrastructure.Services;
 
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -93,7 +93,7 @@ public sealed class DemoDataSeeder
                     Section = section.Title,
                     Clause = section.Clause,
                     Page = section.Page,
-                    ContentHash = Hash(section.Text),
+                    ContentHash = PolicyContentHasher.ComputeCanonical(section.Title, section.Clause, section.Text),
                     TokenCount = EstimateTokens(section.Text)
                 };
 
@@ -107,7 +107,7 @@ public sealed class DemoDataSeeder
                     }
                     catch (Exception ex)
                     {
-                        chunk.Embedding = DeterministicEmbedding(section.Text);
+                        chunk.Embedding = DeterministicEmbeddingGenerator.Generate(section.Text);
                         chunk.Embeddings.Add(NewLegacyOllamaEmbedding(chunk));
                         _logger.LogDebug(ex, "Embedding failed for {Clause}; using deterministic fallback.",
                             section.Clause);
@@ -115,7 +115,7 @@ public sealed class DemoDataSeeder
                 }
                 else
                 {
-                    chunk.Embedding = DeterministicEmbedding(section.Text);
+                    chunk.Embedding = DeterministicEmbeddingGenerator.Generate(section.Text);
                     chunk.Embeddings.Add(NewLegacyOllamaEmbedding(chunk));
                 }
 
@@ -183,7 +183,7 @@ public sealed class DemoDataSeeder
 
     private static PolicyChunkEmbedding NewLegacyOllamaEmbedding(PolicyChunk chunk) => new()
     {
-        PolicyChunk = chunk, Provider = "ollama", Model = "deterministic-local-fallback", Vector = chunk.Embedding!
+        PolicyChunk = chunk, Provider = "ollama", Model = DeterministicEmbeddingGenerator.Model, Vector = chunk.Embedding!
     };
 
     private async Task SeedGeminiEmbeddingsAsync(CancellationToken ct)
@@ -192,7 +192,7 @@ public sealed class DemoDataSeeder
         {
             var provider = _embeddingProviders.Get(AiPipeline.Gemini);
             var chunks = await _db.PolicyChunks.Include(x => x.Embeddings).ToListAsync(ct);
-            var missing = chunks.Where(x => x.Embeddings.All(e => e.Provider != provider.ProviderName)).ToList();
+            var missing = chunks.Where(x => x.Embeddings.All(e => e.Provider != provider.ProviderName || e.Model != provider.ModelName)).ToList();
             if (missing.Count == 0) return;
             var vectors = await provider.EmbedBatchAsync(missing.Select(x => x.Content).ToList(), ct);
             for (var i = 0; i < missing.Count; i++) missing[i].Embeddings.Add(NewEmbedding(missing[i], vectors[i]));
@@ -266,41 +266,5 @@ public sealed class DemoDataSeeder
 
     private static DateTime ToUtc(DateTime value) => DateTime.SpecifyKind(value, DateTimeKind.Utc);
 
-    private static string Hash(string text)
-    {
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(text));
-        return Convert.ToHexString(bytes).ToLowerInvariant();
-    }
-
     private static int EstimateTokens(string text) => (int)Math.Ceiling(text.Length / 4d);
-
-    /// <summary>
-    /// Deterministic 768-dim embedding fallback so hybrid retrieval still returns
-    /// stable results when Ollama is not running during seeding.
-    /// </summary>
-    private static float[] DeterministicEmbedding(string text)
-    {
-        const int dims = 768;
-        var result = new float[dims];
-        uint hash = 2166136261;
-        foreach (var ch in text)
-        {
-            hash ^= ch;
-            hash *= 16777619;
-            result[hash % dims] += 1f;
-        }
-        for (var i = 1; i < text.Length; i++)
-        {
-            hash ^= (uint)text[i - 1] * 31u;
-            hash *= 16777619;
-            result[(hash + (uint)i) % dims] += 0.5f;
-        }
-
-        var norm = 0f;
-        foreach (var v in result) norm += v * v;
-        norm = MathF.Sqrt(norm);
-        if (norm == 0f) norm = 1f;
-        for (var i = 0; i < result.Length; i++) result[i] /= norm;
-        return result;
-    }
 }
