@@ -9,7 +9,7 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright, expect
 
@@ -56,6 +56,8 @@ class DocumentsUiTests(unittest.TestCase):
         self.page = self.context.new_page()
         self.calls = []
         self.errors = []
+        self.review_status = "Pending"
+        self.draft = {"decision": "InsufficientInformation", "proposed_amount": None}
         self.policy_loads = 0
         self.ingested = False
         self.refresh_failure = False
@@ -110,11 +112,19 @@ class DocumentsUiTests(unittest.TestCase):
         elif path == "/api/claims":
             respond(CLAIMS)
         elif path == "/api/review":
-            respond([{"id": "review-1", "claimNumber": "CL-SECOND", "status": "Pending", "priority": "High",
-                      "summary": '{"decision":"InsufficientInformation","proposed_amount":null}'}])
+            selected = parse_qs(url.query).get("status", ["Pending"])[0]
+            respond([{"id": "review-1", "claimNumber": "CL-SECOND", "status": self.review_status, "priority": "High",
+                      "summary": json.dumps(self.draft)}] if selected == self.review_status else [])
         elif path == "/api/review/review-1":
-            respond({"id": "review-1", "claimNumber": "CL-SECOND", "status": "Pending", "priority": "High",
-                     "proposedAmount": None, "currentDraftJson": '{"decision":"InsufficientInformation","proposed_amount":null}'})
+            respond({"id": "review-1", "claimNumber": "CL-SECOND", "status": self.review_status, "priority": "High",
+                     "proposedAmount": self.draft["proposed_amount"], "currentDraftJson": json.dumps(self.draft)})
+        elif method == "POST" and path.startswith("/api/review/review-1/"):
+            action = path.split("/")[-1]
+            if action == "edit":
+                self.draft = json.loads(req.post_data_json["editedDecisionJson"])
+                self.assertEqual(self.draft["proposed_amount"], req.post_data_json["editedAmount"])
+            self.review_status = {"edit": "Edited", "re-review": "Pending", "approve": "Approved"}[action]
+            respond({"newStatus": self.review_status})
         elif path == "/api/review/review-1/explanation":
             respond({"exclusions": [], "anomalies": [], "computationSteps": [], "insufficiencyReason": "Missing terms"})
         elif path == "/api/documents/ingest":
@@ -260,6 +270,29 @@ class DocumentsUiTests(unittest.TestCase):
             "readableWorkflowEvent({type:'engine_completed', payload:{Payable:0, Sufficient:false, InsufficiencyReason:'Missing terms'}})"))
         self.assertNotIn("$0", self.page.evaluate(
             "readableWorkflowEvent({type:'engine_completed', payload:{Payable:null}})"))
+
+    def test_edited_draft_is_discoverable_and_requires_re_review_before_approval(self):
+        self.page.locator('[data-view="review"]').click()
+        item = self.page.locator("[data-review-id]")
+        item.click()
+        self.page.locator('[data-review-action="edit"]').click()
+        self.page.locator("#review-comment").fill("Verified the pricing schedule")
+        self.page.locator("#edited-json").fill('{"decision":"Approve","proposed_amount":4000}')
+        self.page.locator("#edited-amount").fill("4500")
+        self.page.locator("#confirm-review").click()
+        expect(item).to_contain_text("Edited")
+        item.click()
+        expect(self.page.locator('[data-review-action="approve"]')).to_have_count(0)
+        self.page.locator('[data-review-action="re-review"]').click()
+        self.page.locator("#confirm-review").click()
+        expect(item).to_contain_text("Pending")
+        item.click()
+        expect(self.page.locator(".draft-amount")).to_contain_text("4,500")
+        self.page.locator('[data-review-action="approve"]').click()
+        self.page.locator("#confirm-review").click()
+        expect(item).to_have_count(0)
+        self.assertEqual(["edit", "re-review", "approve"], [
+            path.split("/")[-1] for method, path in self.calls if method == "POST" and path.startswith("/api/review/")])
 
     def test_explicit_zero_payout_is_not_missing_information(self):
         self.assertEqual("Calculation complete: payable amount $0 — Exclusion applies.", self.page.evaluate(

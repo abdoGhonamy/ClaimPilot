@@ -9,6 +9,7 @@ using System.Text;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -35,7 +36,7 @@ public sealed class IntegratedWorkflowTests
     private readonly string number = $"INTEGRATION-{Guid.NewGuid():N}";
     private static readonly DateTime Effective = new(2020, 1, 1, 10, 0, 0, DateTimeKind.Utc);
 
-    private static ServiceProvider Services(EmbeddingEndpoint? endpoint = null)
+    private static ServiceProvider Services(EmbeddingEndpoint? endpoint = null, IInterceptor? interceptor = null)
     {
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -47,6 +48,7 @@ public sealed class IntegratedWorkflowTests
         }).Build();
         var services = new ServiceCollection().AddLogging().AddSingleton<IConfiguration>(config)
             .AddInfrastructure(config).AddApplication(config);
+        if (interceptor != null) services.AddDbContext<AppDbContext>(o => o.AddInterceptors(interceptor));
         if (endpoint != null)
         {
             services.AddHttpClient(nameof(OllamaEmbeddingProvider)).ConfigurePrimaryHttpMessageHandler(() => endpoint);
@@ -174,6 +176,53 @@ public sealed class IntegratedWorkflowTests
         var excluded = await Run(root, 6200, "warfare");
         Assert.Equal(0m, excluded.ProposedPayout);
         Assert.Equal(DecisionType.Reject, (await db.Decisions.SingleAsync(d => d.AdjudicationRunId == excluded.RunId)).DecisionType);
+    }
+
+    private sealed class FailLetter : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<Domain.Entities.DecisionLetter>()
+                .Any(e => e.State == EntityState.Added))
+                throw new InvalidOperationException("simulated letter failure");
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    [PostgresFact]
+    public async Task LetterFailureRollsBackHistoryStatusAndFinalDecisionThenAllowsRetry()
+    {
+        await using var root = Services();
+        await using var scope = root.CreateAsyncScope();
+        var sp = scope.ServiceProvider;
+        var db = sp.GetRequiredService<AppDbContext>();
+        await db.Database.MigrateAsync();
+        await Upload(sp);
+        var policies = Controller<PoliciesController>(sp);
+        Ok(await policies.SeedStructuredData(number, 0, new SeedStructuredDataRequest(
+            [new("LIMIT", "Limit", "Limit", 5000, null, null)], []), default));
+        var run = await Run(root, 6200, "flood");
+        var id = run.ApprovalItemId!.Value;
+        var command = new ApproveRequest("test-director", "verified");
+        await using (var faulting = Services(interceptor: new FailLetter()))
+        {
+            await using var failing = faulting.CreateAsyncScope();
+            var service = failing.ServiceProvider.GetRequiredService<IApprovalService>();
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => service.ApproveAsync(id, command, default));
+            Assert.Equal("simulated letter failure", error.Message);
+        }
+
+        await using var fresh = root.CreateAsyncScope();
+        var check = fresh.ServiceProvider.GetRequiredService<AppDbContext>();
+        Assert.Equal(ApprovalStatus.Pending, (await check.ApprovalItems.SingleAsync(i => i.Id == id)).Status);
+        Assert.False(await check.ApprovalHistories.AnyAsync(h => h.ApprovalItemId == id));
+        Assert.False(await check.AuditLogs.AnyAsync(a => a.EntityId == id && a.Action == "Approved"));
+        Assert.False((await check.Decisions.SingleAsync(d => d.AdjudicationRunId == run.RunId)).IsFinal);
+        Assert.Null((await check.AdjudicationRuns.SingleAsync(r => r.Id == run.RunId)).FinalDecisionId);
+        Assert.False(await check.DecisionLetters.AnyAsync(l => l.Decision.AdjudicationRunId == run.RunId));
+        await fresh.ServiceProvider.GetRequiredService<IApprovalService>().ApproveAsync(id, command, default);
+        Assert.Equal(1, await check.DecisionLetters.CountAsync(l => l.Decision.AdjudicationRunId == run.RunId));
     }
 
     private sealed class EmbeddingEndpoint : HttpMessageHandler

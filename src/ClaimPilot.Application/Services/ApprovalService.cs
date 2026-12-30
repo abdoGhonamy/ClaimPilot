@@ -39,7 +39,10 @@ public sealed class ApprovalService : IApprovalService
         _logger = logger;
     }
 
-    public async Task<ReviewActionResult> ApproveAsync(Guid id, ApproveRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> ApproveAsync(Guid id, ApproveRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => ApproveCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> ApproveCoreAsync(Guid id, ApproveRequest req, CancellationToken ct)
     {
         var item = await GetOrThrowAsync(id, ct);
         RequireState(item, ApprovalStatus.Pending);
@@ -57,7 +60,10 @@ public sealed class ApprovalService : IApprovalService
         return new ReviewActionResult(item.Id, item.Status, item.RunId);
     }
 
-    public async Task<ReviewActionResult> RejectAsync(Guid id, RejectRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> RejectAsync(Guid id, RejectRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => RejectCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> RejectCoreAsync(Guid id, RejectRequest req, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.Comment))
             throw new InvalidStateTransitionException("Rejection requires a comment.");
@@ -74,7 +80,10 @@ public sealed class ApprovalService : IApprovalService
         return new ReviewActionResult(item.Id, item.Status, item.RunId);
     }
 
-    public async Task<ReviewActionResult> EditAsync(Guid id, EditRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> EditAsync(Guid id, EditRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => EditCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> EditCoreAsync(Guid id, EditRequest req, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(req.Comment))
             throw new InvalidStateTransitionException("Edit requires a comment.");
@@ -161,7 +170,10 @@ public sealed class ApprovalService : IApprovalService
         return $"Re: {(@ref)}\n{head}{money}{note}\nThis is the final decision issued after human review.";
     }
 
-    public async Task<ReviewActionResult> ReReviewAsync(Guid id, ReReviewRequest req, CancellationToken ct)
+    public Task<ReviewActionResult> ReReviewAsync(Guid id, ReReviewRequest req, CancellationToken ct)
+        => _approvals.ExecuteReviewAsync(id, () => ReReviewCoreAsync(id, req, ct), ct);
+
+    private async Task<ReviewActionResult> ReReviewCoreAsync(Guid id, ReReviewRequest req, CancellationToken ct)
     {
         var item = await GetOrThrowAsync(id, ct);
 

@@ -65,6 +65,9 @@ public interface IChunkRepository
 
 public interface IApprovalRepository
 {
+    // Persistent implementations lock the item and commit all review writes together.
+    Task<T> ExecuteReviewAsync<T>(Guid id, Func<Task<T>> operation, CancellationToken ct) => operation();
+
     Task<ApprovalItem?> GetAsync(Guid id, CancellationToken ct, bool includeHistory = false);
     Task<ApprovalItem> AddAsync(ApprovalItem item, CancellationToken ct);
     Task AddHistoryAsync(ApprovalHistory history, CancellationToken ct);
