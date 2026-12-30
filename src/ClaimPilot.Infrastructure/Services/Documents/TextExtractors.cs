@@ -1,4 +1,7 @@
+using System.Text;
 using System.Xml.Linq;
+
+using UglyToad.PdfPig.Content;
 
 using UglyToad.PdfPig;
 
@@ -30,34 +33,74 @@ public sealed class PdfTextExtractor : IFileTextExtractor
         return Task.FromResult(new ExtractedDocument(fullText, sections));
     }
 
-    private static string ReconstructPageLines(UglyToad.PdfPig.Content.Page page)
+    private static string ReconstructPageLines(Page page)
     {
+        // Letter baselines are independent of glyph descenders. Anchor each
+        // line to its first word so small offsets cannot accumulate into the
+        // next visual line.
         var words = page.GetWords()
             .Where(w => !string.IsNullOrWhiteSpace(w.Text))
-            .OrderByDescending(w => (double)w.BoundingBox.Bottom)
-            .ThenBy(w => (double)w.BoundingBox.Left)
-            .ToList();
-
-        var lines = new List<string>();
-        var current = new List<string>();
-        double? lineBottom = null;
-        foreach (var w in words)
-        {
-            var bottom = (double)w.BoundingBox.Bottom;
-            var height = (double)w.BoundingBox.Height;
-            if (lineBottom.HasValue && Math.Abs(bottom - lineBottom.Value) > Math.Max(2.0, height * 0.5))
+            .Select(w => new
             {
-                lines.Add(string.Join(" ", current));
-                current = new List<string>();
-            }
-            lineBottom = bottom;
-            current.Add(w.Text);
+                Word = w,
+                Baseline = w.Letters.Count > 0
+                    ? Median(w.Letters.Select(l => l.StartBaseLine.Y))
+                    : w.BoundingBox.Bottom,
+                Height = w.BoundingBox.Height
+            })
+            .OrderByDescending(w => w.Baseline)
+            .ThenBy(w => w.Word.BoundingBox.Left);
+
+        var lines = new List<(string Text, double Baseline, double Height)>();
+        var current = new List<Word>();
+        double anchor = 0, anchorHeight = 0;
+
+        void Flush()
+        {
+            if (current.Count == 0) return;
+            lines.Add((string.Join(" ", current.OrderBy(w => w.BoundingBox.Left).Select(w => w.Text)),
+                anchor, Median(current.Select(w => w.BoundingBox.Height))));
+            current.Clear();
         }
 
-        if (current.Count > 0)
-            lines.Add(string.Join(" ", current));
+        foreach (var w in words)
+        {
+            var tolerance = Math.Clamp(Math.Min(anchorHeight, w.Height) * .3, 1.5, 4.0);
+            if (current.Count > 0 && Math.Abs(w.Baseline - anchor) > tolerance)
+                Flush();
+            if (current.Count == 0)
+            {
+                anchor = w.Baseline;
+                anchorHeight = w.Height;
+            }
+            current.Add(w.Word);
+        }
+        Flush();
 
-        return string.Join("\n", lines);
+        // PDF has no paragraph markers. Preserve conspicuous vertical gaps
+        // while keeping ordinary line wrapping as a single line break.
+        var gaps = lines.Zip(lines.Skip(1), (a, b) => a.Baseline - b.Baseline)
+            .Where(g => g > 0).Order().ToArray();
+        var typicalGap = gaps.Length > 1 ? Median(gaps.Take((gaps.Length + 1) / 2)) : 0;
+        var text = new StringBuilder();
+        for (var i = 0; i < lines.Count; i++)
+        {
+            if (i > 0)
+            {
+                var gap = lines[i - 1].Baseline - lines[i].Baseline;
+                var threshold = Math.Max(typicalGap * 1.6,
+                    Math.Max(lines[i - 1].Height, lines[i].Height) * 2.0);
+                text.Append(gap > threshold ? "\n\n" : "\n");
+            }
+            text.Append(lines[i].Text);
+        }
+        return PolicyTextNormalizer.Normalize(text.ToString());
+    }
+
+    private static double Median(IEnumerable<double> values)
+    {
+        var ordered = values.Order().ToArray();
+        return (ordered[(ordered.Length - 1) / 2] + ordered[ordered.Length / 2]) / 2;
     }
 }
 
@@ -69,15 +112,15 @@ public sealed class MarkdownTextExtractor : IFileTextExtractor
            contentType.Equals("text/markdown", StringComparison.OrdinalIgnoreCase) ||
            fileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase);
 
-    public Task<ExtractedDocument> ExtractAsync(Stream content, string fileName, CancellationToken ct)
+    public async Task<ExtractedDocument> ExtractAsync(Stream content, string fileName, CancellationToken ct)
     {
         using var reader = new StreamReader(content);
-        var text = reader.ReadToEnd().Replace("\r\n", "\n");
+        var text = PolicyTextNormalizer.Normalize(await reader.ReadToEndAsync(ct));
         var sections = new List<ExtractedSection>
         {
             new ExtractedSection("markdown", string.Empty, null, text)
         };
-        return Task.FromResult(new ExtractedDocument(text, sections));
+        return new ExtractedDocument(text, sections);
     }
 }
 
@@ -91,20 +134,28 @@ public sealed class DocxTextExtractor : IFileTextExtractor
 
     public Task<ExtractedDocument> ExtractAsync(Stream content, string fileName, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         using var archive = new System.IO.Compression.ZipArchive(content, System.IO.Compression.ZipArchiveMode.Read);
         var entry = archive.GetEntry("word/document.xml")
             ?? throw new InvalidOperationException("Invalid DOCX: missing word/document.xml.");
 
         using var stream = entry.Open();
         var doc = XDocument.Load(stream);
-        var paragraphs = doc.Descendants(XName.Get("p", "http://schemas.openxmlformats.org/wordprocessingml/2006/main"))
-            .Select(p => string.Concat(
-                p.Descendants(XName.Get("t", "http://schemas.openxmlformats.org/wordprocessingml/2006/main"))
-                    .Select(t => t.Value)))
-            .Where(t => !string.IsNullOrWhiteSpace(t))
-            .ToList();
+        XNamespace w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+        var paragraphs = new List<string>();
+        foreach (var paragraph in doc.Descendants(w + "p"))
+        {
+            ct.ThrowIfCancellationRequested();
+            // Preserve separators represented by WordprocessingML elements
+            // instead of concatenating the words on either side of a tab/break.
+            var text = string.Concat(paragraph.Descendants().Select(node =>
+                node.Name == w + "t" ? node.Value :
+                node.Name == w + "tab" ? " " :
+                node.Name == w + "br" || node.Name == w + "cr" ? "\n" : string.Empty));
+            if (!string.IsNullOrWhiteSpace(text)) paragraphs.Add(text);
+        }
 
-        var fullText = string.Join('\n', paragraphs);
+        var fullText = PolicyTextNormalizer.Normalize(string.Join("\n\n", paragraphs));
         var sections = new List<ExtractedSection>
         {
             new ExtractedSection("docx", string.Empty, null, fullText)

@@ -24,7 +24,7 @@ public static class PolicyTextNormalizer
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
 
-        text = text.Replace("\r\n", "\n").Replace('\r', '\n').Replace('\t', ' ');
+        text = text.Replace("\r\n", "\n").Replace('\r', '\n').Replace('\t', ' ').Replace('\u00A0', ' ');
         text = GluedLabel.Replace(text, "\n");
         text = GluedHeading.Replace(text, "\n${h}\n");
         text = Regex.Replace(text, @"[ ]{2,}", " ");
