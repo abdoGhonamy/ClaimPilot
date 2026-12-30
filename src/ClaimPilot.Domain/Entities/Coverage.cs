@@ -6,7 +6,7 @@ public class CoverageItem
 {
     public Guid Id { get; set; }
     public Guid PolicyVersionId { get; set; }
-    public required PolicyVersion PolicyVersion { get; set; }
+    public PolicyVersion PolicyVersion { get; set; } = null!;
     public required string Code { get; set; }
     public required string Name { get; set; }
     public CoverageType Type { get; set; }
@@ -21,7 +21,7 @@ public class Exclusion
 {
     public Guid Id { get; set; }
     public Guid PolicyVersionId { get; set; }
-    public required PolicyVersion PolicyVersion { get; set; }
+    public PolicyVersion PolicyVersion { get; set; } = null!;
     public required string Code { get; set; }
     public required string Name { get; set; }
     public required string Description { get; set; }

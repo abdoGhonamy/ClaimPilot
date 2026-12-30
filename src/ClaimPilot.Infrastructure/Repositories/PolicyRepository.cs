@@ -75,6 +75,12 @@ public sealed class PolicyRepository : IPolicyRepository
 
     public Task AddVersionAsync(PolicyVersion version, CancellationToken ct)
     {
+        if (version.Policy is { } parent)
+        {
+            if (version.PolicyId == Guid.Empty) version.PolicyId = parent.Id;
+            if (version.PolicyId != parent.Id || _db.Entry(parent).State == EntityState.Detached)
+                version.Policy = null!;
+        }
         _db.PolicyVersions.Add(version);
         return _db.SaveChangesAsync(ct);
     }
@@ -98,11 +104,24 @@ public sealed class PolicyRepository : IPolicyRepository
             .Select(e => e.Code)
             .ToListAsync(ct);
 
-        var coverageSet = existingCoverageCodes.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var exclusionSet = existingExclusionCodes.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var coverageSet = existingCoverageCodes.Select(code => code.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var exclusionSet = existingExclusionCodes.Select(code => code.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        var addedCoverage = coverageList.Where(c => !coverageSet.Contains(c.Code)).ToList();
-        var addedExclusions = exclusionList.Where(e => !exclusionSet.Contains(e.Code)).ToList();
+        foreach (var item in coverageList)
+        {
+            item.Code = item.Code.Trim();
+            item.PolicyVersionId = policyVersionId;
+            item.PolicyVersion = null!;
+        }
+        foreach (var item in exclusionList)
+        {
+            item.Code = item.Code.Trim();
+            item.PolicyVersionId = policyVersionId;
+            item.PolicyVersion = null!;
+        }
+
+        var addedCoverage = coverageList.Where(c => coverageSet.Add(c.Code)).ToList();
+        var addedExclusions = exclusionList.Where(e => exclusionSet.Add(e.Code)).ToList();
 
         if (addedCoverage.Count > 0)
             _db.CoverageItems.AddRange(addedCoverage);

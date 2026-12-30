@@ -19,7 +19,7 @@ public class PolicyVersion
 {
     public Guid Id { get; set; }
     public Guid PolicyId { get; set; }
-    public required Policy Policy { get; set; }
+    public Policy Policy { get; set; } = null!;
     public required int Version { get; set; }
     public required DateTime EffectiveDate { get; set; }
     public Guid? SupersedesVersionId { get; set; }
@@ -34,7 +34,7 @@ public class PolicyChunk
 {
     public Guid Id { get; set; }
     public Guid PolicyVersionId { get; set; }
-    public required PolicyVersion PolicyVersion { get; set; }
+    public PolicyVersion PolicyVersion { get; set; } = null!;
     public required string Content { get; set; }
     public required string Section { get; set; }
     public required string Clause { get; set; }
@@ -52,7 +52,7 @@ public class PolicyChunkEmbedding
 {
     public Guid Id { get; set; }
     public Guid PolicyChunkId { get; set; }
-    public required PolicyChunk PolicyChunk { get; set; }
+    public PolicyChunk PolicyChunk { get; set; } = null!;
     public required string Provider { get; set; }
     public required string Model { get; set; }
     public required float[] Vector { get; set; }
