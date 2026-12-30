@@ -201,4 +201,72 @@ public class ApprovalServiceStateMachineTests
         Assert.Empty(item.History);
         Assert.Equal(5000, _claims.Draft.ApprovedAmount);
     }
+
+    [Fact]
+    public async Task EscalatedIncompleteDraft_CanBeEditedReReviewedAndApprovedWithoutDeadlock()
+    {
+        var item = NewPendingItem();
+        item.Summary = """{"decision":"InsufficientInformation","proposed_amount":null}""";
+        _claims.Draft.DecisionType = DecisionType.InsufficientInformation;
+        _claims.Draft.ApprovedAmount = null;
+
+        var escalated = await _service.EscalateAsync(item.Id,
+            new EscalateRequest("adjuster", new[] { "Adjuster" }, "needs supervisor"), default);
+        Assert.Equal(ApprovalStatus.Escalated, escalated.NewStatus);
+        Assert.Equal(AssigneeRole.Supervisor, item.AssignedTo);
+
+        // Neither direct approval nor re-review shortcut can unlock an incomplete escalated draft.
+        await Assert.ThrowsAsync<InvalidStateTransitionException>(() =>
+            _service.ApproveAsync(item.Id, new ApproveRequest("supervisor", null), default));
+        await Assert.ThrowsAsync<InvalidStateTransitionException>(() =>
+            _service.ReReviewAsync(item.Id, new ReReviewRequest("supervisor", "shortcut"), default));
+
+        const string json = """{"decision":"Approve","proposed_amount":4200}""";
+        var edited = await _service.EditAsync(item.Id,
+            new EditRequest("supervisor", "verified terms", json, 4200m), default);
+        Assert.Equal(ApprovalStatus.Edited, edited.NewStatus);
+
+        var returned = await _service.ReReviewAsync(item.Id,
+            new ReReviewRequest("supervisor", "ready for final approval"), default);
+        Assert.Equal(ApprovalStatus.Pending, returned.NewStatus);
+
+        var approved = await _service.ApproveAsync(item.Id,
+            new ApproveRequest("supervisor", "approved after review"), default);
+        Assert.Equal(ApprovalStatus.Approved, approved.NewStatus);
+        Assert.True(_claims.Draft.IsFinal);
+        Assert.Equal(4200m, _claims.Draft.ApprovedAmount);
+        Assert.Contains("$4,200.00", Assert.Single(_claims.Letters).LetterText);
+    }
+
+    [Fact]
+    public async Task EscalatedIncompleteDraft_CanBeRejectedDirectlyWithComment()
+    {
+        var item = NewPendingItem();
+        item.Summary = """{"decision":"InsufficientInformation","proposed_amount":null}""";
+        _claims.Draft.DecisionType = DecisionType.InsufficientInformation;
+        _claims.Draft.ApprovedAmount = null;
+
+        await _service.EscalateAsync(item.Id,
+            new EscalateRequest("adjuster", new[] { "Adjuster" }, "needs supervisor"), default);
+
+        var rejected = await _service.RejectAsync(item.Id,
+            new RejectRequest("supervisor", "not covered"), default);
+        Assert.Equal(ApprovalStatus.Rejected, rejected.NewStatus);
+        Assert.Empty(_claims.Letters);
+    }
+
+    [Fact]
+    public async Task FinalizedRejectDecision_LetterStatesNoPayoutWithoutApprovedAmountWording()
+    {
+        var item = NewPendingItem();
+        const string json = """{"decision":"Reject","proposed_amount":0}""";
+        await _service.EditAsync(item.Id, new EditRequest("supervisor", "excluded peril", json, 0m), default);
+        await _service.ReReviewAsync(item.Id, new ReReviewRequest("supervisor", "verified"), default);
+        await _service.ApproveAsync(item.Id, new ApproveRequest("supervisor", "confirmed denial"), default);
+
+        var letter = Assert.Single(_claims.Letters).LetterText;
+        Assert.Contains("denied your claim", letter);
+        Assert.Contains("No payout is approved.", letter);
+        Assert.DoesNotContain("approved amount", letter, StringComparison.OrdinalIgnoreCase);
+    }
 }

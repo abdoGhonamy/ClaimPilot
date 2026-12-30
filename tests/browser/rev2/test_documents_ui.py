@@ -294,6 +294,31 @@ class DocumentsUiTests(unittest.TestCase):
         self.assertEqual(["edit", "re-review", "approve"], [
             path.split("/")[-1] for method, path in self.calls if method == "POST" and path.startswith("/api/review/")])
 
+    def test_escalated_incomplete_draft_is_discoverable_and_recoverable(self):
+        self.review_status = "Escalated"
+        self.page.locator('[data-view="review"]').click()
+        item = self.page.locator("[data-review-id]")
+        expect(item).to_contain_text("Escalated")
+        item.click()
+        expect(self.page.locator('[data-review-action="approve"]')).to_have_count(0)
+        expect(self.page.locator('[data-review-action="re-review"]')).to_have_count(0)
+        self.page.locator('[data-review-action="edit"]').click()
+        self.page.locator("#review-comment").fill("Supervisor verified schedule")
+        self.page.locator("#edited-json").fill('{"decision":"Approve","proposed_amount":4500}')
+        self.page.locator("#edited-amount").fill("4500")
+        self.page.locator("#confirm-review").click()
+        expect(item).to_contain_text("Edited")
+        item.click()
+        self.page.locator('[data-review-action="re-review"]').click()
+        self.page.locator("#confirm-review").click()
+        expect(item).to_contain_text("Pending")
+        item.click()
+        self.page.locator('[data-review-action="approve"]').click()
+        self.page.locator("#confirm-review").click()
+        expect(item).to_have_count(0)
+        self.assertEqual(["edit", "re-review", "approve"], [
+            path.split("/")[-1] for method, path in self.calls if method == "POST" and path.startswith("/api/review/")])
+
     def test_explicit_zero_payout_is_not_missing_information(self):
         self.assertEqual("Calculation complete: payable amount $0 — Exclusion applies.", self.page.evaluate(
             "readableWorkflowEvent({type:'engine_completed', payload:{Payable:0, Sufficient:true, InsufficiencyReason:'Exclusion applies'}})"))

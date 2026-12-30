@@ -34,7 +34,8 @@ public sealed class DocumentsController : ControllerBase
         IFormFile file,
         CancellationToken ct)
     {
-        Response.Headers["X-Correlation-ID"] = HttpContext.TraceIdentifier;
+        var correlationId = ResolveCorrelationId();
+        Response.Headers["X-Correlation-ID"] = correlationId;
         if (string.IsNullOrWhiteSpace(policyNumber) || policyNumber.Trim().Length > 64)
             throw new ValidationException("Policy number must contain 1 to 64 characters.");
         if (version < 0) throw new ValidationException("Version cannot be negative.");
@@ -44,10 +45,18 @@ public sealed class DocumentsController : ControllerBase
         await using var stream = file.OpenReadStream();
         var result = await _ingestion.IngestAsync(
             policyNumber.Trim(), version, effectiveDate, file.FileName, file.ContentType, stream,
-            User.Identity?.Name ?? "system", HttpContext.TraceIdentifier, ct);
+            User.Identity?.Name ?? "system", correlationId, ct);
 
         var response = new IngestDocumentResponse(result.DocumentReference, result.Status,
             result.ChunksCreated, result.ChunksSkipped, result.Error, result.CorrelationId);
         return result.Status == DocumentStatus.Failed ? UnprocessableEntity(response) : Ok(response);
+    }
+
+    private string ResolveCorrelationId()
+    {
+        var incoming = Request.Headers["X-Correlation-ID"].FirstOrDefault()?.Trim();
+        if (!string.IsNullOrEmpty(incoming) && incoming.Length <= 128 && incoming.All(ch => !char.IsControl(ch)))
+            return incoming;
+        return HttpContext.TraceIdentifier;
     }
 }

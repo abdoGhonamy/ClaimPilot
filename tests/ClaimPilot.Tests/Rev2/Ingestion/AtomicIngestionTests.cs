@@ -244,4 +244,39 @@ public sealed class AtomicIngestionTests
         Assert.Equal(2, Assert.Single(Assert.Single(policy.Versions).Chunks).Embeddings.Count);
         Assert.Equal(2, await check.AuditLogs.CountAsync(a => a.CorrelationId == number));
     }
+
+    [PostgresFact]
+    public async Task IngestSkipsRetiredAndDraftPredecessorsWhenLinkingSupersedesVersion()
+    {
+        await using var server = new TestDatabase();
+        await server.Migrate();
+        providers.Offline = true;
+        await using (var db = server.Open())
+        {
+            Assert.Equal(1, (await Upload(db, version: 0)).ChunksCreated);
+            var policy = await db.Policies.SingleAsync(p => p.PolicyNumber == number);
+            db.PolicyVersions.AddRange(
+                new PolicyVersion
+                {
+                    PolicyId = policy.Id, Version = 1, EffectiveDate = new DateTime(2022, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+                    Status = PolicyVersionStatus.Retired
+                },
+                new PolicyVersion
+                {
+                    PolicyId = policy.Id, Version = 2, EffectiveDate = new DateTime(2023, 1, 1, 0, 0, 0, DateTimeKind.Utc),
+                    Status = PolicyVersionStatus.Draft
+                });
+            await db.SaveChangesAsync();
+            Assert.Equal(1, (await Upload(db, version: 3)).ChunksCreated);
+        }
+
+        await using var check = server.Open();
+        var versions = await check.PolicyVersions
+            .Where(v => v.Policy.PolicyNumber == number)
+            .OrderBy(v => v.Version)
+            .ToListAsync();
+        var v0 = versions.Single(v => v.Version == 0);
+        var v3 = versions.Single(v => v.Version == 3);
+        Assert.Equal(v0.Id, v3.SupersedesVersionId);
+    }
 }

@@ -107,7 +107,9 @@ public sealed class DocumentIngestionService(
                     current = new PolicyVersion
                     {
                         Id = Guid.NewGuid(), PolicyId = policy.Id, Version = version, EffectiveDate = effectiveDate,
-                        SupersedesVersionId = versions.Where(v => v.Version < version).MaxBy(v => v.Version)?.Id
+                        SupersedesVersionId = versions
+                            .Where(v => v.Version < version && v.Status is PolicyVersionStatus.Active or PolicyVersionStatus.Superseded)
+                            .MaxBy(v => v.Version)?.Id
                     };
                     db.PolicyVersions.Add(current);
                 }
@@ -205,13 +207,21 @@ public sealed class DocumentIngestionService(
         return created;
     }
 
-    private static bool IsUploadRace(Exception? ex) => ex is PostgresException
+    private static bool IsUploadRace(Exception? ex)
     {
-        SqlState: PostgresErrorCodes.UniqueViolation,
-        ConstraintName: "AK_Policies_PolicyNumber" or "IX_Policies_PolicyNumber" or
-            "IX_PolicyVersions_PolicyId_Version" or "IX_PolicyChunks_PolicyVersionId_ContentHash" or
-            "IX_PolicyChunkEmbeddings_PolicyChunkId_Provider_Model"
-    };
+        for (var current = ex; current is not null; current = current.InnerException)
+        {
+            if (current is PostgresException
+                {
+                    SqlState: PostgresErrorCodes.UniqueViolation,
+                    ConstraintName: "AK_Policies_PolicyNumber" or "IX_Policies_PolicyNumber" or
+                        "IX_PolicyVersions_PolicyId_Version" or "IX_PolicyChunks_PolicyVersionId_ContentHash" or
+                        "IX_PolicyChunkEmbeddings_PolicyChunkId_Provider_Model"
+                })
+                return true;
+        }
+        return false;
+    }
 
     private static string Clean(string text) => text.Replace("\r\n", "\n").Replace('\r', '\n')
         .Replace('\t', ' ').Replace('\u00a0', ' ');

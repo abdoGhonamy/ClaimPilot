@@ -53,13 +53,14 @@ public sealed class PoliciesController : ControllerBase
             var coverage = await _policies.GetCoverageItemsAsync(version.Id, ct);
             var exclusions = await _policies.GetExclusionsAsync(version.Id, ct);
             var sections = await _policies.GetChunksAsync(version.Id, ct);
+            var readiness = PolicyReadiness.Evaluate(coverage, sections.Count);
             wordings.Add(new PolicyWordingDto(
                 version.Version, version.EffectiveDate, version.Status.ToString(),
                 coverage.Select(item => new CoverageItemDto(item.Code, item.Name, item.Type.ToString(), item.Amount,
                     item.PercentageRate, item.Description)).ToList(),
                 exclusions.Select(item => new PolicyExclusionDto(item.Code, item.Name, item.Description)).ToList(),
                 sections.Select(item => new PolicySectionDto(item.Section, item.Clause, item.Page, item.Content)).ToList(),
-                PolicyReadiness.ActiveLimit(coverage).HasValue));
+                readiness.IsAdjudicationReady));
         }
 
         return Ok(new PolicyDetailDto(policy.PolicyNumber, policy.Name, policy.ProductLine,

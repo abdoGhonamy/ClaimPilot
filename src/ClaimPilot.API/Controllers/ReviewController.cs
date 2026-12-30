@@ -94,7 +94,17 @@ public sealed class ReviewController : ControllerBase
         // The authorization filter runs before model binding and checks the existing exposure.
         var draft = ReviewDraft.Parse(request.EditedDecisionJson, request.EditedAmount);
         var authority = HttpContext.RequestServices.GetRequiredService<IAuthorityService>();
-        if (!await authority.CanApproveAsync(User, draft.Amount!.Value, "Edit", ct)) return Forbid();
+        if (!await authority.CanApproveAsync(User, draft.Amount!.Value, "Edit", ct))
+        {
+            var budget = authority.GetThresholdForUser(User);
+            return new ObjectResult(new ProblemDetails
+            {
+                Status = StatusCodes.Status403Forbidden,
+                Title = "Approval authority exceeded.",
+                Detail = $"Your approval authority (${budget:N2}) does not cover this amount (${draft.Amount.Value:N2}). Please escalate this item to a higher role."
+            })
+            { StatusCode = StatusCodes.Status403Forbidden };
+        }
         return Ok(await _service.EditAsync(approvalItemId,
             new EditRequest(ReviewerId(), request.Comment, request.EditedDecisionJson, draft.Amount), ct));
     }

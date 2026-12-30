@@ -143,7 +143,7 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
                 JsonSerializer.Serialize(new { version = version.Version, effective_date = version.EffectiveDate }), runCt);
 
             var coverageItems = await _policies.GetCoverageItemsAsync(version.Id, runCt);
-            var limit = PolicyReadiness.ActiveLimit(coverageItems);
+            var readiness = PolicyReadiness.Evaluate(coverageItems);
 
             state = new RequestState
             {
@@ -151,7 +151,7 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
                 VersionId = version.Id,
                 Version = version.Version,
                 EffectiveDate = version.EffectiveDate,
-                PolicyLimit = limit,
+                PolicyLimit = readiness.ActiveLimit,
                 CoverageItems = coverageItems,
                 Exclusions = await _policies.GetExclusionsAsync(version.Id, runCt)
             };
@@ -172,10 +172,10 @@ public sealed class SupervisorOrchestrator : IClaimsOrchestrator
             var computation = _engine.Compute(new ComputationRequest
             {
                 ClaimAmount = claim.ClaimAmount,
-                Deductible = state.CoverageItems.FirstOrDefault(c => c.IsActive && c.Type == CoverageType.Deductible)?.Amount,
-                CoinsuranceRate = state.CoverageItems.FirstOrDefault(c => c.IsActive && c.Type == CoverageType.Coinsurance)?.PercentageRate,
-                CoverageLimit = limit,
-                HasStructuredCoverage = limit.HasValue,
+                Deductible = readiness.ActiveDeductible,
+                CoinsuranceRate = readiness.ActiveCoinsuranceRate,
+                CoverageLimit = readiness.ActiveLimit,
+                HasStructuredCoverage = readiness.IsAdjudicationReady,
                 ApplicableExclusions = state.ApplicableExclusions.Select(a => a.Code).ToList()
             });
 

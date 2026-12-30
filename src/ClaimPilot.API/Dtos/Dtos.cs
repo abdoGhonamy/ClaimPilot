@@ -70,7 +70,7 @@ public sealed record PolicyWordingDto(
     IReadOnlyList<PolicySectionDto> Sections,
     bool IsAdjudicationReady = false)
 {
-    public bool IsSearchable => Sections.Count > 0;
+    public bool IsSearchable => ClaimPilot.Domain.Services.PolicyReadiness.IsSearchable(Sections.Count);
 }
 
 public sealed record CoverageItemDto(

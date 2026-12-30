@@ -60,12 +60,17 @@ public sealed class DeterministicAdjudicationEngine : IAdjudicationEngine
         }
 
         if (request.HasStructuredCoverage == false ||
-            (request.Deductible is null && request.CoinsuranceRate is null && request.CoverageLimit is null))
+            (request.Deductible is null && request.CoinsuranceRate is null && request.CoverageLimit is null) ||
+            request.Deductible < 0m ||
+            request.CoinsuranceRate is <= 0m or > 1m ||
+            request.CoverageLimit <= 0m)
         {
-            const string reason = "Required structured coverage terms are missing for the applicable policy version. Manual review is required.";
+            var reason = request.Deductible < 0m || request.CoinsuranceRate is <= 0m or > 1m || request.CoverageLimit <= 0m
+                ? "Structured coverage terms contain invalid deductible, coinsurance, or limit values. Manual review is required."
+                : "Required structured coverage terms are missing for the applicable policy version. Manual review is required.";
             steps.Add(new ComputationStep
             {
-                Step = "missing_structured_coverage", Description = "Missing structured coverage", Detail = reason
+                Step = "missing_structured_coverage", Description = "Missing or invalid structured coverage", Detail = reason
             });
             return new Computation
             {
